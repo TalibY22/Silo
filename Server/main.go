@@ -73,13 +73,17 @@ func setupRouter() *gin.Engine {
 	r.POST("/output", controllers.RecieveOutput)
 	r.GET("/output", controllers.ShowOutput)
 	
-	//agents
 	r.GET("/agents", controllers.ShowAgents)
+	r.GET("/health", controllers.HealthCheck)
 	r.POST("/agents", controllers.StoreAgents)
 	r.DELETE("/agents/:id", controllers.DeleteAgent)
 	r.GET("/agents/:id/download", controllers.DownloadAgent)
+	r.GET("/agents/:id/install", controllers.DownloadInstallScript)
 	r.POST("/upload", controllers.StoreFiles)
-	//r.GET("/files", controllers.ShowFiles)
+	r.GET("/files", controllers.ShowFiles)
+
+	// Static files for uploads
+	r.Static("/uploads", "./Server/Uploads")
 
 	return r
 }

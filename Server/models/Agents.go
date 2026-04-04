@@ -7,8 +7,8 @@ import (
 type Agent struct {
 	ID          uint      `json:"id" gorm:"primary_key"`
 	Name        string    `json:"name" gorm:"not null"`
-	OS          string    `json:"os" gorm:"not null"`
-	Status      string    `json:"status" gorm:"not null"`
+	OS          string    `json:"os" gorm:"not null;default:'unknown'"`
+	Status      string    `json:"status" gorm:"not null;default:'offline'"`
 	LastSeen    time.Time `json:"last_seen"`
 	IpAddress   string    `json:"ip_address"`
 	MacAddress  string    `json:"mac_address"`

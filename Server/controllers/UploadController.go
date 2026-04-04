@@ -14,14 +14,15 @@ import (
 
 var uploaddir = "./Server/Uploads"
 
+// function to stor files receieced from agents
 func StoreFiles(c *gin.Context) {
-	// Try to get the file from either "file" or "screenshot" field
+
 	var file *multipart.FileHeader
 	var err error
 
 	file, err = c.FormFile("file")
 	if err != nil {
-		// If "file" field doesn't exist, try "screenshot" field
+
 		file, err = c.FormFile("screenshot")
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "No file received: " + err.Error()})
@@ -29,31 +30,28 @@ func StoreFiles(c *gin.Context) {
 		}
 	}
 
-	// Get agent ID from request - try both "agent" and "agent_id" fields
+	//tie a file to a agent/bot
 	agentID := c.PostForm("agent")
 	if agentID == "" {
 		agentID = c.PostForm("agent_id")
 		if agentID == "" {
-			// Default to "unknown" if no agent ID is provided
+
 			agentID = "unknown"
 		}
 	}
 
-	// Create upload directory if it doesn't exist
 	if err := os.MkdirAll(uploaddir, os.ModePerm); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not create upload directory: " + err.Error()})
 		return
 	}
 
-	// Generate a unique filename with timestamp
 	timestamp := time.Now().Format("20060102-150405")
 	filename := filepath.Base(file.Filename)
 
-	// If it's a screenshot, use a more descriptive name
 	if _, err := c.FormFile("screenshot"); err == nil {
 		filename = "screenshot-" + agentID + "-" + timestamp + filepath.Ext(file.Filename)
 	} else {
-		// For regular files, just add timestamp to avoid overwriting
+
 		ext := filepath.Ext(filename)
 		basename := filename[:len(filename)-len(ext)]
 		filename = basename + "-" + timestamp + ext
@@ -61,32 +59,45 @@ func StoreFiles(c *gin.Context) {
 
 	dst := filepath.Join(uploaddir, filename)
 
-	// Save the file
 	if err := c.SaveUploadedFile(file, dst); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save file: " + err.Error()})
 		return
 	}
 
-	// Construct file URL
 	fileURL := "/uploads/" + filename
 
-	// Create file record
 	fileRecord := models.Files{
 		Filename: filename,
 		FileUrl:  fileURL,
 		Agent:    agentID,
 	}
 
-	// Save file metadata to database using the global DB instance
 	if err := models.DB.Create(&fileRecord).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save file metadata: " + err.Error()})
 		return
 	}
 
-	// Return success response
 	c.JSON(http.StatusOK, gin.H{
 		"message": "File uploaded successfully",
 		"file":    filename,
 		"url":     fileURL,
 	})
+}
+
+// ShowFiles retrieves file records, optionally filtered by agent ID
+func ShowFiles(c *gin.Context) {
+	var files []models.Files
+	agentID := c.Query("agent_id")
+
+	query := models.DB
+	if agentID != "" {
+		query = query.Where("agent = ?", agentID)
+	}
+
+	if err := query.Find(&files).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve files: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"data": files})
 }

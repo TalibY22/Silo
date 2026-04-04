@@ -11,3 +11,7 @@ type Files struct {
 }
 
 
+type GetFile struct {
+
+	AgentID int `json:"agent_id" binding:"required"`
+}

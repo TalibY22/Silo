@@ -10,15 +10,27 @@ import (
 
 func ShowCommands(c *gin.Context) {
 	var commands []models.Command
-
-	models.DB.Find(&commands)
+	
+	agentID := c.Query("agent_id")
+	
+	if agentID != "" {
+		models.DB.Where("agent_id = ? AND status = 'pending'", agentID).Find(&commands)
+		// Mark fetched commands as executed so they aren't executed again if fetched multiple times
+		if len(commands) > 0 {
+			for _, cmd := range commands {
+				models.DB.Model(&cmd).Update("status", "executed")
+			}
+		}
+	} else {
+		models.DB.Find(&commands)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"data": commands})
 }
 
-// TODO:REMOVE THE PREVIOUS COMMADS
+// StoreCommands creates a new command for a specific agent
 func StoreCommands(c *gin.Context) {
-	var input models.CreateCommand
+	var input models.CreateAgentCommand
 
 	//Check if a value is required but its not in the request
 	if err := c.ShouldBindJSON(&input); err != nil {
@@ -28,16 +40,14 @@ func StoreCommands(c *gin.Context) {
 
 	// Create a Command model instance with agent_id
 	command := models.Command{
-		AgentID:   1, // Default agent ID or get from request
+		AgentID:   input.AgentID, 
 		Command:   input.Command,
-		Arguments: input.Arguments, // This could contain a password for sudo commands
+		Arguments: input.Arguments,
+		Status:    "pending",
 	}
 
-	if err := models.DB.Exec("DELETE FROM commands").Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
+	// We don't delete previous commands anymore, we log them.
+	// But to keep it light, let's just insert
 	if err := models.DB.Create(&command).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -61,17 +71,10 @@ func RecieveOutput(c *gin.Context) {
 		Output:        input.Output,
 	}
 
-	if err := models.DB.Exec("DELETE FROM outputs").Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
 	if err := models.DB.Create(&output).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-
-	models.DB.Create(&output)
 
 	c.JSON(http.StatusOK, gin.H{"message": "output recieved"})
 }
@@ -80,7 +83,12 @@ func ShowOutput(c *gin.Context) {
 
 	var outputs []models.Output
 
-	models.DB.Find(&outputs)
+	agentID := c.Query("agent_id")
+	if agentID != "" {
+		models.DB.Where("agent_id = ?", agentID).Order("id DESC").Find(&outputs)
+	} else {
+		models.DB.Order("id DESC").Find(&outputs)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"data": outputs})
 

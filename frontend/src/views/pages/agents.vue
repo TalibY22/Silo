@@ -19,6 +19,18 @@ const filters = ref({
 const submitted = ref(false);
 const loading = ref(false);
 
+const filesDialog = ref(false);
+const agentFiles = ref([]);
+const filesLoading = ref(false);
+const selectedFileAgent = ref(null);
+
+const commandDialog = ref(false);
+const commandInput = ref('');
+const commandOutputs = ref([]);
+const commandLoading = ref(false);
+const commandAgent = ref(null);
+let commandTimer = null;
+
 const operatingSystems = ref([
     { label: 'Linux', value: 'linux' },
     { label: 'Windows', value: 'windows' },
@@ -47,7 +59,22 @@ async function loadAgents() {
         const response = await fetch(`${API_URL}/agents`);
         if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
         const data = await response.json();
-        agents.value = data.data || [];
+        
+        const now = new Date();
+        agents.value = (data.data || []).map(a => {
+            a.lastSeen = a.last_seen; // Alias for UI template
+            if (a.last_seen && new Date(a.last_seen).getTime() > 0) {
+                const diffMs = now - new Date(a.last_seen);
+                if (diffMs > 120000) {
+                    a.status = 'offline';
+                } else {
+                    a.status = 'online';
+                }
+            } else {
+                a.status = 'offline';
+            }
+            return a;
+        });
     } catch (error) {
         console.error('Error loading agents:', error);
         toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to load agents', life: 3000 });
@@ -72,6 +99,16 @@ function getOsIcon(os) {
     if (os === 'windows') return 'pi pi-microsoft';
     if (os === 'macos') return 'pi pi-apple';
     return 'pi pi-server';
+}
+
+function getFileIcon(filename) {
+    if (!filename) return 'pi pi-file';
+    const ext = filename.split('.').pop().toLowerCase();
+    if (['jpg', 'jpeg', 'png', 'gif'].includes(ext)) return 'pi pi-image text-blue-500';
+    if (['txt', 'log'].includes(ext)) return 'pi pi-file-edit text-green-500';
+    if (['pdf'].includes(ext)) return 'pi pi-file-pdf text-red-500';
+    if (['zip', 'rar', 'tar', 'gz'].includes(ext)) return 'pi pi-file-archive text-yellow-500';
+    return 'pi pi-file text-gray-500';
 }
 
 function openNew() {
@@ -171,12 +208,106 @@ function downloadAgent(ag) {
     }
 }
 
+function installAgent(ag) {
+    const installCmd = `curl -sSL ${API_URL}/agents/${ag.id}/install | sudo bash`;
+    navigator.clipboard.writeText(installCmd);
+    toast.add({ severity: 'success', summary: 'Copied', detail: 'Installation command copied to clipboard', life: 3000 });
+}
+
 function exportCSV() {
     dt.value.exportCSV();
 }
 
+async function viewFiles(ag) {
+    selectedFileAgent.value = ag;
+    filesDialog.value = true;
+    filesLoading.value = true;
+    try {
+        const response = await fetch(`${API_URL}/files?agent_id=${ag.id}`);
+        if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
+        const data = await response.json();
+        // Server might return data.data or a direct array
+        agentFiles.value = data.data || data || [];
+    } catch (error) {
+        console.error('Error loading files:', error);
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to load files', life: 3000 });
+    } finally {
+        filesLoading.value = false;
+    }
+}
+
+function downloadFile(file) {
+    if (file.FileUrl) {
+        window.open(`${API_URL}${file.FileUrl}`, '_blank');
+    }
+}
+
+function openCommandDialog(ag) {
+    commandAgent.value = ag;
+    commandInput.value = '';
+    commandOutputs.value = [];
+    commandDialog.value = true;
+    loadCommandOutputs();
+    if (commandTimer) clearInterval(commandTimer);
+    commandTimer = setInterval(loadCommandOutputs, 2000);
+}
+
+function closeCommandDialog() {
+    commandDialog.value = false;
+    if (commandTimer) clearInterval(commandTimer);
+    commandTimer = null;
+}
+
+async function loadCommandOutputs() {
+    if (!commandAgent.value) return;
+    try {
+        const response = await fetch(`${API_URL}/output?agent_id=${commandAgent.value.id}`);
+        if (!response.ok) return;
+        const data = await response.json();
+        commandOutputs.value = data.data || [];
+    } catch (e) {}
+}
+
+async function executeCommand(cmdStr) {
+    const cmdToRun = typeof cmdStr === 'string' ? cmdStr : commandInput.value;
+    if (!cmdToRun.trim() || !commandAgent.value) return;
+    
+    commandLoading.value = true;
+    try {
+        const response = await fetch(`${API_URL}/command`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                agent_id: commandAgent.value.id,
+                command: cmdToRun,
+                arguments: ''
+            })
+        });
+        if (!response.ok) throw new Error('Query error');
+        toast.add({ severity: 'success', summary: 'Sent', detail: 'Command Sent: ' + cmdToRun, life: 2000 });
+        if (typeof cmdStr !== 'string') commandInput.value = ''; // clear input after sending only if from input box
+        loadCommandOutputs(); // refresh immediately
+    } catch (error) {
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Could not send command', life: 3000 });
+    } finally {
+        commandLoading.value = false;
+    }
+}
+
+let agentTimer = null;
+
 onMounted(() => {
     loadAgents();
+    // Auto-refresh agents list to keep healthchecks accurate
+    agentTimer = setInterval(() => {
+        loadAgents();
+    }, 15000);
+});
+
+import { onUnmounted } from 'vue';
+onUnmounted(() => {
+    if (agentTimer) clearInterval(agentTimer);
+    if (commandTimer) clearInterval(commandTimer);
 });
 </script>
 
@@ -387,12 +518,36 @@ onMounted(() => {
                     <template #body="slotProps">
                         <div class="action-buttons">
                             <Button 
+                                icon="pi pi-code" 
+                                severity="success" 
+                                text 
+                                rounded 
+                                @click="openCommandDialog(slotProps.data)" 
+                                v-tooltip.top="'Command Shell'"
+                            />
+                            <Button 
+                                icon="pi pi-folder-open" 
+                                severity="help" 
+                                text 
+                                rounded 
+                                @click="viewFiles(slotProps.data)" 
+                                v-tooltip.top="'View Files'"
+                            />
+                            <Button 
                                 icon="pi pi-download" 
                                 severity="secondary" 
                                 text 
                                 rounded 
                                 @click="downloadAgent(slotProps.data)" 
-                                v-tooltip.top="'Download Agent'"
+                                v-tooltip.top="'Download Agent Binary'"
+                            />
+                            <Button 
+                                icon="pi pi-bolt" 
+                                severity="info" 
+                                text 
+                                rounded 
+                                @click="installAgent(slotProps.data)" 
+                                v-tooltip.top="'Copy Install Command'"
                             />
                             <Button 
                                 icon="pi pi-pencil" 
@@ -496,6 +651,83 @@ onMounted(() => {
                 <Button label="Cancel" icon="pi pi-times" severity="secondary" outlined @click="deleteAgentsDialog = false" />
                 <Button label="Delete All" icon="pi pi-trash" severity="danger" @click="deleteSelectedAgents" />
             </template>
+        </Dialog>
+
+        <Dialog v-model:visible="filesDialog" :style="{ width: '800px' }" :header="'Files - ' + (selectedFileAgent ? selectedFileAgent.name : '')" :modal="true" class="files-dialog">
+            <div class="files-container">
+                <DataTable
+                    :value="agentFiles"
+                    :paginator="true"
+                    :rows="5"
+                    :loading="filesLoading"
+                    class="files-table"
+                >
+                    <template #empty>
+                        <div class="empty-state">
+                            <i class="pi pi-folder-open"></i>
+                            <h4>No Files Found</h4>
+                            <p>This agent hasn't sent any files or logs yet.</p>
+                        </div>
+                    </template>
+                    <Column field="Filename" header="File Name">
+                        <template #body="slotProps">
+                            <div class="file-name-cell">
+                                <i :class="getFileIcon(slotProps.data.Filename)"></i>
+                                <span>{{ slotProps.data.Filename }}</span>
+                            </div>
+                        </template>
+                    </Column>
+                    <Column header="Actions" style="width: 8rem">
+                        <template #body="slotProps">
+                            <Button 
+                                icon="pi pi-download" 
+                                severity="secondary" 
+                                outlined 
+                                rounded
+                                size="small"
+                                @click="downloadFile(slotProps.data)" 
+                                v-tooltip.top="'Download'"
+                            />
+                        </template>
+                    </Column>
+                </DataTable>
+            </div>
+        </Dialog>
+
+        <Dialog v-model:visible="commandDialog" :style="{ width: '80%' }" :header="'Terminal - ' + (commandAgent ? commandAgent.name : '')" :modal="true" class="terminal-dialog" @hide="closeCommandDialog">
+            <div class="terminal-quick-actions">
+                <Button label="Screenshot" icon="pi pi-camera" size="small" outlined severity="info" @click="executeCommand('screenshot')" />
+                <Button label="Webcam" icon="pi pi-video" size="small" outlined severity="warning" @click="executeCommand('webcam')" />
+                <Button label="Chrome History" icon="pi pi-history" size="small" outlined severity="help" @click="executeCommand('chrome-history')" />
+                <Button label="Isolate File..." icon="pi pi-lock" size="small" severity="danger" outlined @click="commandInput = 'isolate /path/to/file'" v-tooltip.top="'Creates an isolated unreadable copy and renames given file'" />
+                <Button label="Download File..." icon="pi pi-download" size="small" severity="success" outlined @click="commandInput = 'download /path/to/file'" v-tooltip.top="'Fetches specific file to Server Uploads'" />
+            </div>
+            <div class="terminal-container">
+                <div class="terminal-output">
+                    <div v-for="out in commandOutputs" :key="out.id" class="cmd-block">
+                        <div class="cmd-input">
+                            <span class="prompt">root@{{ commandAgent?.name }}:~$</span> {{ out.given_command }}
+                        </div>
+                        <div class="cmd-result">{{ out.output }}</div>
+                    </div>
+                </div>
+                <div class="terminal-input-row">
+                    <span class="prompt">root@{{ commandAgent?.name }}:~$</span>
+                    <InputText 
+                        v-model="commandInput" 
+                        class="term-input" 
+                        placeholder="Enter command (e.g., ls -la, webcam, isolate /tmp/malware.sh)..." 
+                        @keyup.enter="executeCommand"
+                        :disabled="commandLoading"
+                    />
+                    <Button 
+                        icon="pi pi-send" 
+                        severity="success" 
+                        @click="executeCommand" 
+                        :loading="commandLoading"
+                    />
+                </div>
+            </div>
         </Dialog>
     </div>
 </template>
@@ -807,6 +1039,91 @@ onMounted(() => {
 
 .delete-content strong {
     color: var(--text-color);
+}
+
+.files-dialog .file-name-cell {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-weight: 500;
+}
+
+.files-dialog .file-name-cell i {
+    font-size: 1.25rem;
+}
+
+.files-container {
+    padding-top: 1rem;
+}
+
+.terminal-quick-actions {
+    display: flex;
+    gap: 0.5rem;
+    padding-bottom: 1rem;
+    flex-wrap: wrap;
+}
+
+.terminal-container {
+    background-color: #1e1e1e;
+    color: #00ff00;
+    font-family: 'JetBrains Mono', 'Courier New', Courier, monospace;
+    border-radius: 0.5rem;
+    padding: 1rem;
+    height: 60vh;
+    display: flex;
+    flex-direction: column;
+}
+
+.terminal-output {
+    flex-grow: 1;
+    overflow-y: auto;
+    margin-bottom: 2rem;
+    display: flex;
+    flex-direction: column-reverse; /* Keep latest at bottom visually via API order if inverted, or just render normally. We ordered DESC in backend, so it's newest at the top. Let's make it column so newest shows first */
+}
+
+.cmd-block {
+    margin-bottom: 1rem;
+    border-bottom: 1px dotted #333;
+    padding-bottom: 1rem;
+}
+
+.cmd-input {
+    color: #fff;
+    font-weight: 600;
+    margin-bottom: 0.5rem;
+}
+
+.cmd-result {
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: #d4d4d4;
+}
+
+.prompt {
+    color: #ff5555;
+    margin-right: 0.5rem;
+}
+
+.terminal-input-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    background: #2d2d2d;
+    padding: 0.5rem;
+    border-radius: 0.25rem;
+}
+
+.term-input {
+    flex-grow: 1;
+    background: transparent;
+    border: none;
+    color: #00ff00;
+    font-family: inherit;
+}
+
+.term-input:focus {
+    box-shadow: none;
 }
 
 @media screen and (max-width: 1200px) {

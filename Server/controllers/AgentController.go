@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+	"fmt"
 
 	"github.com/gin-gonic/gin"
 )
@@ -45,12 +46,38 @@ func StoreAgents(c *gin.Context) {
 	}
 
 	// Compile the agent binary
-	if err := compileAgentBinary(agent); err != nil {
+	serverURL := "http://" + c.Request.Host
+	if err := compileAgentBinary(agent, serverURL); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Agent created but binary compilation failed: " + err.Error()})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"data": agent})
+}
+
+func UpdateAgent(c *gin.Context) {
+	fmt.Print("")
+}
+
+// HealthCheck allows endpoints to report their online status and update LastSeen
+func HealthCheck(c *gin.Context) {
+	agentID := c.Query("agent_id")
+	if agentID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Agent ID required"})
+		return
+	}
+
+	var agent models.Agent
+	if err := models.DB.Where("id = ?", agentID).First(&agent).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Agent not found"})
+		return
+	}
+
+	agent.LastSeen = time.Now()
+	agent.Status = "online"
+	models.DB.Save(&agent)
+
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
 // DeleteAgent deletes an agent from the database
@@ -70,45 +97,18 @@ func DeleteAgent(c *gin.Context) {
 
 	// Delete the agent binary if it exists
 	binaryPath := filepath.Join("./Server/Binaries", "edr-agent-"+id)
+	if agent.OS == "windows" {
+		binaryPath += ".exe"
+	}
 	if _, err := os.Stat(binaryPath); err == nil {
 		os.Remove(binaryPath)
 	}
 
 	c.JSON(http.StatusOK, gin.H{"data": true})
 }
-
-// DownloadAgent allows downloading the agent binary
-func DownloadAgent(c *gin.Context) {
-	id := c.Param("id")
-
-	var agent models.Agent
-	if err := models.DB.First(&agent, id).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Agent not found"})
-		return
-	}
-
-	// Check if binary exists
-	binaryPath := filepath.Join("./Server/Binaries", "edr-agent-"+id)
-	if _, err := os.Stat(binaryPath); os.IsNotExist(err) {
-		// Try to compile it if it doesn't exist
-		if err := compileAgentBinary(agent); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to compile agent binary: " + err.Error()})
-			return
-		}
-	}
-
-	// Set appropriate headers for binary download
-	c.Header("Content-Description", "File Transfer")
-	c.Header("Content-Transfer-Encoding", "binary")
-	c.Header("Content-Disposition", "attachment; filename=edr-agent-"+agent.Name)
-	c.Header("Content-Type", "application/octet-stream")
-
-	// Serve the file
-	c.File(binaryPath)
-}
-
+    
 // Helper function to compile the agent binary
-func compileAgentBinary(agent models.Agent) error {
+func compileAgentBinary(agent models.Agent, serverURL string) error {
 	// Create binaries directory if it doesn't exist
 	binariesDir := "./Server/Binaries"
 	if err := os.MkdirAll(binariesDir, os.ModePerm); err != nil {
@@ -120,15 +120,17 @@ func compileAgentBinary(agent models.Agent) error {
 
 	// Set up the build command based on the target OS
 	var cmd *exec.Cmd
+	ldflags := "-X main.ServerURL=" + serverURL + " -X main.AgentID=" + strconv.Itoa(int(agent.ID))
+
 	switch agent.OS {
 	case "linux":
-		cmd = exec.Command("go", "build", "-o", outputFile, "./Agent/LinuxAgent.go")
+		cmd = exec.Command("go", "build", "-ldflags", ldflags, "-o", outputFile, "./Agent/LinuxAgent.go")
 	case "windows":
-		cmd = exec.Command("go", "build", "-o", outputFile+".exe", "./Agent/LinuxAgent.go") // Replace with WindowsAgent.go when available
+		cmd = exec.Command("go", "build", "-ldflags", ldflags, "-o", outputFile+".exe", "./Agent/LinuxAgent.go")
 	case "macos":
-		cmd = exec.Command("go", "build", "-o", outputFile, "./Agent/LinuxAgent.go") // Replace with MacAgent.go when available
+		cmd = exec.Command("go", "build", "-ldflags", ldflags, "-o", outputFile, "./Agent/LinuxAgent.go")
 	default:
-		return nil // Skip compilation for unknown OS
+		return nil
 	}
 
 	// Set environment variables for cross-compilation if needed
