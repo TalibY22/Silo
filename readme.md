@@ -33,13 +33,13 @@ Do not use this tool on systems without explicit permission.
 ##  Screenshots
 
 ### Dashboard
-![Dashboard](/Server/Server/Uploads/Home.png)
+![Dashboard](/Server/Server/Uploads/screenshots/Home.png)
 
 ### Live monitor
-![Commands](/Server/Server/Uploads/LiveMonitor.png)
+![Commands](/Server/Server/Uploads/screenshots/LiveMonitor.png)
 
 ### Terminal
-![Files](/Server/Server/Uploads/terminal.png)
+![Files](/Server/Server/Uploads/screenshots/terminal.png)
 
 ## tech Stack
 
