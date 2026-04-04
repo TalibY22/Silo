@@ -2,7 +2,7 @@
 
 ##  Overview
 
-A lightweight **remote management agent** built using Go and Vue, created as a personal project to understand how remote administration and system interaction work at a low level.
+A lightweight **remote management agent** built using Go and Vue, created as a personal project to understand how RAT and system interaction work at a low level.
 
 The project focuses on Linux environments (the primary OS I work with) and explores concepts relevant to **cybersecurity research and red team simulations**.
 
