@@ -30,16 +30,16 @@ Do not use this tool on systems without explicit permission.
 
 ---
 
-## 🖼️ Screenshots
+##  Screenshots
 
 ### Dashboard
-![Dashboard](./Server/Uploads/Home.png)
+![Dashboard](/Server/Uploads/Home.png)
 
 ### Live monitor
-![Commands](./Server/Uploads/LiveMonitor.png)
+![Commands](/Server/Uploads/LiveMonitor.png)
 
 ### Terminal
-![Files](./Server/Uploads/terminal.png)
+![Files](/Server/Uploads/terminal.png)
 
 ## tech Stack
 
