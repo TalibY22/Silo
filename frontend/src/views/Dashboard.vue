@@ -1,7 +1,6 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount, computed } from 'vue';
-
-const API_URL = 'http://localhost:8080';
+import { apiFetch } from '@/service/api';
 
 const stats = ref({
     totalAgents: 0,
@@ -17,6 +16,7 @@ const agentStatus = ref([]);
 const threatTimeline = ref([]);
 const loading = ref(true);
 const currentTime = ref(new Date());
+const sessionStart = Date.now();
 let timeInterval = null;
 let dataInterval = null;
 
@@ -34,38 +34,33 @@ const formattedTime = computed(() => {
 });
 
 const systemUptime = computed(() => {
-    const hours = Math.floor(Math.random() * 720) + 24;
-    const days = Math.floor(hours / 24);
-    const remainingHours = hours % 24;
-    return `${days}d ${remainingHours}h`;
+    const mins = Math.floor((currentTime.value.getTime() - sessionStart) / 60000);
+    const hrs = Math.floor(mins / 60);
+    return `${hrs}h ${mins % 60}m`;
 });
 
 async function fetchDashboardData() {
     try {
-        const [logsRes, agentsRes] = await Promise.all([
-            fetch(`${API_URL}/logs?limit=10`),
-            fetch(`${API_URL}/agents`)
-        ]);
-        
-        const logsData = await logsRes.json();
-        const agentsData = await agentsRes.json();
-        
-        if (logsData.data) {
-            recentLogs.value = logsData.data.slice(0, 8);
-            stats.value.totalLogs = logsData.pagination?.total || logsData.data.length;
-            stats.value.criticalEvents = logsData.data.filter(l => l.event === 'ERROR').length;
-            stats.value.warningEvents = logsData.data.filter(l => l.event === 'WARNING').length;
-            stats.value.bashCommands = logsData.data.filter(l => l.event === 'BASH').length;
+        const res = await apiFetch('/dashboard/stats');
+        const data = await res.json();
+
+        if (data.stats) {
+            stats.value.totalAgents = data.stats.total_agents || 0;
+            stats.value.onlineAgents = data.stats.online_agents || 0;
+            stats.value.totalLogs = data.stats.total_logs || 0;
+            stats.value.criticalEvents = data.stats.open_alerts || data.stats.high_sev_logs || 0;
+            stats.value.warningEvents = data.stats.isolated_agents || 0;
+            stats.value.bashCommands = data.stats.high_sev_logs || 0;
         }
-        
-        if (agentsData.data) {
-            agentStatus.value = agentsData.data;
-            stats.value.totalAgents = agentsData.data.length;
-            stats.value.onlineAgents = agentsData.data.filter(a => a.status === 'online').length;
+        if (data.recent_logs) {
+            recentLogs.value = data.recent_logs;
         }
-        
-        generateThreatTimeline();
-        
+        if (data.agents) {
+            agentStatus.value = data.agents;
+        }
+        if (data.timeline) {
+            threatTimeline.value = data.timeline;
+        }
     } catch (error) {
         console.error('Error fetching dashboard data:', error);
     } finally {
@@ -73,37 +68,30 @@ async function fetchDashboardData() {
     }
 }
 
-function generateThreatTimeline() {
-    const events = ['INFO', 'WARNING', 'ERROR', 'BASH', 'CONNECTION'];
-    const timeline = [];
-    for (let i = 0; i < 24; i++) {
-        timeline.push({
-            hour: i,
-            events: Math.floor(Math.random() * 50) + 5,
-            threats: Math.floor(Math.random() * 10)
-        });
-    }
-    threatTimeline.value = timeline;
-}
-
 function getEventClass(event) {
     const classes = {
-        'ERROR': 'bg-red-500/20 text-red-400 border-red-500/30',
-        'WARNING': 'bg-amber-500/20 text-amber-400 border-amber-500/30',
-        'INFO': 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30',
-        'BASH': 'bg-purple-500/20 text-purple-400 border-purple-500/30',
-        'CONNECTION': 'bg-green-500/20 text-green-400 border-green-500/30'
+        'suspicious_process': 'bg-red-500/20 text-red-400 border-red-500/30',
+        'suspicious_commandline': 'bg-red-500/20 text-red-400 border-red-500/30',
+        'persistence_change': 'bg-orange-500/20 text-orange-400 border-orange-500/30',
+        'suspicious_dns_query': 'bg-amber-500/20 text-amber-400 border-amber-500/30',
+        'file_event': 'bg-cyan-500/20 text-[#CB7087] border-cyan-500/30',
+        'process_created': 'bg-purple-500/20 text-purple-400 border-purple-500/30',
+        'external_network_connection': 'bg-green-500/20 text-green-400 border-green-500/30',
+        'usb_storage_connected': 'bg-amber-500/20 text-amber-400 border-amber-500/30'
     };
     return classes[event] || 'bg-gray-500/20 text-gray-400 border-gray-500/30';
 }
 
 function getEventIcon(event) {
     const icons = {
-        'ERROR': 'pi pi-exclamation-circle',
-        'WARNING': 'pi pi-exclamation-triangle',
-        'INFO': 'pi pi-info-circle',
-        'BASH': 'pi pi-hashtag',
-        'CONNECTION': 'pi pi-link'
+        'suspicious_process': 'pi pi-exclamation-circle',
+        'suspicious_commandline': 'pi pi-exclamation-triangle',
+        'persistence_change': 'pi pi-shield',
+        'suspicious_dns_query': 'pi pi-globe',
+        'file_event': 'pi pi-file',
+        'process_created': 'pi pi-cog',
+        'external_network_connection': 'pi pi-link',
+        'usb_storage_connected': 'pi pi-eject'
     };
     return icons[event] || 'pi pi-circle';
 }
@@ -142,7 +130,7 @@ onBeforeUnmount(() => {
         <div class="dashboard-header">
             <div class="header-left">
                 <h1 class="dashboard-title">
-                    <i class="pi pi-shield mr-3 text-cyan-400"></i>
+                    <i class="pi pi-shield mr-3 text-[#CB7087]"></i>
                     Security Operations Center
                 </h1>
                 <p class="dashboard-subtitle">Real-time endpoint monitoring and threat detection</p>
@@ -172,10 +160,6 @@ onBeforeUnmount(() => {
                         {{ stats.onlineAgents }} Online
                     </div>
                 </div>
-                <div class="stat-trend trend-up">
-                    <i class="pi pi-arrow-up"></i>
-                    12%
-                </div>
             </div>
 
             <div class="stat-card stat-logs">
@@ -185,11 +169,7 @@ onBeforeUnmount(() => {
                 <div class="stat-content">
                     <div class="stat-value">{{ stats.totalLogs.toLocaleString() }}</div>
                     <div class="stat-label">Total Events</div>
-                    <div class="stat-detail">Last 24 hours</div>
-                </div>
-                <div class="stat-trend trend-up">
-                    <i class="pi pi-arrow-up"></i>
-                    8%
+                    <div class="stat-detail">Stored in database</div>
                 </div>
             </div>
 
@@ -199,27 +179,19 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="stat-content">
                     <div class="stat-value">{{ stats.criticalEvents }}</div>
-                    <div class="stat-label">Critical Events</div>
-                    <div class="stat-detail">Requires attention</div>
-                </div>
-                <div class="stat-trend trend-down">
-                    <i class="pi pi-arrow-down"></i>
-                    5%
+                    <div class="stat-label">Open Alerts</div>
+                    <div class="stat-detail">Needs triage</div>
                 </div>
             </div>
 
             <div class="stat-card stat-commands">
                 <div class="stat-icon">
-                    <i class="pi pi-code"></i>
+                    <i class="pi pi-shield"></i>
                 </div>
                 <div class="stat-content">
                     <div class="stat-value">{{ stats.bashCommands }}</div>
-                    <div class="stat-label">Commands Executed</div>
-                    <div class="stat-detail">Shell activity</div>
-                </div>
-                <div class="stat-trend trend-neutral">
-                    <i class="pi pi-minus"></i>
-                    0%
+                    <div class="stat-label">High-Severity Logs</div>
+                    <div class="stat-detail">Flagged activity</div>
                 </div>
             </div>
         </div>
@@ -397,7 +369,7 @@ onBeforeUnmount(() => {
     align-items: flex-start;
     margin-bottom: 2rem;
     padding-bottom: 1.5rem;
-    border-bottom: 1px solid rgba(6, 182, 212, 0.2);
+    border-bottom: 1px solid rgba(203, 112, 135, 0.2);
 }
 
 .dashboard-title {
@@ -478,7 +450,7 @@ onBeforeUnmount(() => {
     left: 0;
     right: 0;
     height: 3px;
-    background: linear-gradient(90deg, rgba(6, 182, 212, 0.8), rgba(6, 182, 212, 0.2));
+    background: linear-gradient(90deg, rgba(203, 112, 135, 0.8), rgba(203, 112, 135, 0.2));
 }
 
 .stat-card:hover {
@@ -495,7 +467,7 @@ onBeforeUnmount(() => {
     width: 3rem;
     height: 3rem;
     border-radius: 0.75rem;
-    background: rgba(6, 182, 212, 0.1);
+    background: rgba(203, 112, 135, 0.1);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -659,7 +631,7 @@ onBeforeUnmount(() => {
 
 .chart-bar {
     flex: 1;
-    background: rgba(6, 182, 212, 0.3);
+    background: rgba(203, 112, 135, 0.3);
     border-radius: 2px 2px 0 0;
     position: relative;
     min-height: 4px;
@@ -667,7 +639,7 @@ onBeforeUnmount(() => {
 }
 
 .chart-bar:hover {
-    background: rgba(6, 182, 212, 0.5);
+    background: rgba(203, 112, 135, 0.5);
 }
 
 .bar-threat {
@@ -827,7 +799,7 @@ onBeforeUnmount(() => {
     width: 2rem;
     height: 2rem;
     border-radius: 0.5rem;
-    background: rgba(6, 182, 212, 0.1);
+    background: rgba(203, 112, 135, 0.1);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -939,8 +911,8 @@ onBeforeUnmount(() => {
 }
 
 .quick-action-btn:hover {
-    background: rgba(6, 182, 212, 0.1);
-    border-color: rgba(6, 182, 212, 0.3);
+    background: rgba(203, 112, 135, 0.1);
+    border-color: rgba(203, 112, 135, 0.3);
     transform: translateY(-2px);
 }
 

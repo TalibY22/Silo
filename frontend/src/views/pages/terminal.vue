@@ -3,7 +3,7 @@
         <div class="terminal-header">
             <div class="header-left">
                 <div class="header-title">
-                    <i class="pi pi-code text-cyan-400"></i>
+                    <i class="pi pi-code text-[#CB7087]"></i>
                     <div>
                         <h1>Remote Terminal</h1>
                         <p>Execute commands on connected agents</p>
@@ -11,6 +11,12 @@
                 </div>
             </div>
             <div class="header-right">
+                <select v-model.number="selectedAgentId" class="bg-[#FFFFFF] border border-[#EDBECA] text-[#CB7087] text-xs rounded px-2.5 py-1.5 font-mono">
+                    <option :value="0">All Agents (Broadcast)</option>
+                    <option v-for="ag in agents" :key="ag.id" :value="ag.id">
+                        #{{ ag.id }} {{ ag.name }} ({{ ag.status }})
+                    </option>
+                </select>
                 <div class="session-info">
                     <span class="session-label">SESSION</span>
                     <span class="session-id">{{ sessionId }}</span>
@@ -45,31 +51,8 @@
                 </div>
 
                 <div class="terminal-body" ref="output" @click="focusInput">
-                    <div class="welcome-message">
-                        <pre class="ascii-art">
-███████╗██╗██╗      ██████╗     ███████╗██████╗ ██████╗ 
-██╔════╝██║██║     ██╔═══██╗    ██╔════╝██╔══██╗██╔══██╗
-███████╗██║██║     ██║   ██║    █████╗  ██║  ██║██████╔╝
-╚════██║██║██║     ██║   ██║    ██╔══╝  ██║  ██║██╔══██╗
-███████║██║███████╗╚██████╔╝    ███████╗██████╔╝██║  ██║
-╚══════╝╚═╝╚══════╝ ╚═════╝     ╚══════╝╚═════╝ ╚═╝  ╚═╝</pre>
-                        <div class="welcome-text">
-                            <p>Endpoint Detection & Response Terminal v1.0.0</p>
-                            <p class="dim">Type 'help' for available commands</p>
-                        </div>
-                    </div>
-
-                    <div class="init-messages">
-                        <div class="init-line">
-                            <span class="timestamp">[{{ formatTime(startTime) }}]</span>
-                            <span class="success">✓</span>
-                            <span>Initializing secure connection...</span>
-                        </div>
-                        <div class="init-line">
-                            <span class="timestamp">[{{ formatTime(startTime) }}]</span>
-                            <span class="success">✓</span>
-                            <span>Connection established. Terminal ready.</span>
-                        </div>
+                    <div class="mb-4 text-xs text-[#6E565F] border-b border-slate-800 pb-2">
+                        Connected to Silo EDR. Type <span class="text-slate-200 font-mono">help</span> for built-in commands (`ps`, `sockets`, `screenshot`, `record-screen 10`, `isolate-host`, `browse /tmp`).
                     </div>
 
                     <div v-for="(cmd, index) in commands" :key="index" class="command-block">
@@ -189,9 +172,14 @@
 </template>
 
 <script>
+import { apiFetch } from '@/service/api';
+import { subscribeRealtime } from '@/service/realtime';
+
 export default {
     data() {
         return {
+            selectedAgentId: 0,
+            agents: [],
             commandInput: '',
             commands: [],
             commandHistory: [],
@@ -207,11 +195,11 @@ export default {
             sessionId: this.generateSessionId(),
             quickCommands: [
                 { cmd: 'ls -la', label: 'List Files', icon: 'pi pi-folder' },
-                { cmd: 'ps aux', label: 'Processes', icon: 'pi pi-list' },
-                { cmd: 'df -h', label: 'Disk Usage', icon: 'pi pi-database' },
-                { cmd: 'uname -a', label: 'System Info', icon: 'pi pi-info-circle' },
-                { cmd: 'whoami', label: 'Current User', icon: 'pi pi-user' },
-                { cmd: 'netstat -tulpn', label: 'Network', icon: 'pi pi-globe' }
+                { cmd: 'ps', label: 'Processes', icon: 'pi pi-list' },
+                { cmd: 'sockets', label: 'Sockets', icon: 'pi pi-globe' },
+                { cmd: 'screenshot', label: 'Screenshot', icon: 'pi pi-camera' },
+                { cmd: 'record-screen 10', label: 'Record 10s', icon: 'pi pi-video' },
+                { cmd: 'isolate-host', label: 'Isolate Host', icon: 'pi pi-lock' }
             ]
         };
     },
@@ -233,8 +221,25 @@ export default {
         this.dateTimeInterval = setInterval(this.updateDateTime, 1000);
         this.$refs.terminalInput.focus();
         this.$refs.output.parentNode.addEventListener('click', this.focusInput);
+        this.loadAgents();
         this.fetchCurrentCommand();
         this.fetchCommandOutput();
+        this.stopRealtime = subscribeRealtime((ev) => {
+            if (ev.type === 'output' && ev.data) {
+                const output = ev.data;
+                if (this.selectedAgentId && String(output.agent_id) !== String(this.selectedAgentId)) return;
+                const pendingCommand = this.commands.find(cmd =>
+                    cmd.command === output.given_command &&
+                    (cmd.status === 'pending' || cmd.status === 'interactive')
+                );
+                if (pendingCommand) {
+                    pendingCommand.response = output.output;
+                    pendingCommand.status = 'complete';
+                    pendingCommand.class = 'success';
+                    this.scrollToBottom();
+                }
+            }
+        });
         this.pollingInterval = setInterval(() => {
             this.fetchCommandOutput();
         }, 5000);
@@ -242,6 +247,7 @@ export default {
     beforeDestroy() {
         clearInterval(this.dateTimeInterval);
         clearInterval(this.pollingInterval);
+        if (this.stopRealtime) this.stopRealtime();
         this.$refs.output.parentNode.removeEventListener('click', this.focusInput);
     },
     methods: {
@@ -342,21 +348,30 @@ export default {
                 cmd.class = "error";
             }
         },
+        async loadAgents() {
+            try {
+                const res = await apiFetch('/agents');
+                const data = await res.json();
+                this.agents = data.data || [];
+                if (this.agents.length > 0 && this.selectedAgentId === 0) {
+                    const online = this.agents.find(a => a.status === 'online');
+                    if (online) this.selectedAgentId = online.id;
+                }
+            } catch (e) {}
+        },
         async sendCommandToAgent(command, password = "") {
-            const response = await fetch('http://localhost:8080/command', {
+            const response = await apiFetch('/command', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-                credentials: 'include',
-                body: JSON.stringify({ command: command, arguments: password ? password : "" })
+                body: JSON.stringify({ agent_id: this.selectedAgentId, command: command, arguments: password ? password : "" })
             });
             if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
             return await response.json();
         },
         async sendInteractiveInputToAgent(command, input) {
-            const response = await fetch('http://localhost:8080/interactive-input', {
+            const response = await apiFetch('/interactive-input', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-                credentials: 'include',
                 body: JSON.stringify({ command: command, input: input })
             });
             if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
@@ -364,10 +379,7 @@ export default {
         },
         async fetchCurrentCommand() {
             try {
-                const response = await fetch('http://localhost:8080/command', {
-                    credentials: 'include',
-                    headers: { 'Accept': 'application/json' }
-                });
+                const response = await apiFetch('/command');
                 if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
                 const data = await response.json();
                 if (data.data && data.data.length > 0) {
@@ -379,10 +391,8 @@ export default {
         },
         async fetchCommandOutput() {
             try {
-                const response = await fetch('http://localhost:8080/output', {
-                    credentials: 'include',
-                    headers: { 'Accept': 'application/json' }
-                });
+                const q = this.selectedAgentId ? `?agent_id=${this.selectedAgentId}` : '';
+                const response = await apiFetch(`/output${q}`);
                 if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
                 const data = await response.json();
                 if (data.data && data.data.length > 0) {
@@ -532,7 +542,7 @@ export default {
     display: flex;
     flex-direction: column;
     background: #0d1117;
-    border: 1px solid rgba(6, 182, 212, 0.2);
+    border: 1px solid rgba(203, 112, 135, 0.2);
     border-radius: 1rem;
     overflow: hidden;
 }
@@ -543,7 +553,7 @@ export default {
     justify-content: space-between;
     padding: 0.75rem 1rem;
     background: #161b22;
-    border-bottom: 1px solid rgba(6, 182, 212, 0.1);
+    border-bottom: 1px solid rgba(203, 112, 135, 0.1);
 }
 
 .window-controls {
@@ -738,7 +748,7 @@ export default {
 .interactive-field {
     flex: 1;
     background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(6, 182, 212, 0.3);
+    border: 1px solid rgba(203, 112, 135, 0.3);
     border-radius: 0.375rem;
     padding: 0.5rem 0.75rem;
     font-family: 'JetBrains Mono', monospace;
@@ -856,8 +866,8 @@ export default {
 }
 
 .quick-cmd:hover {
-    background: rgba(6, 182, 212, 0.1);
-    border-color: rgba(6, 182, 212, 0.3);
+    background: rgba(203, 112, 135, 0.1);
+    border-color: rgba(203, 112, 135, 0.3);
 }
 
 .history-list {

@@ -1,44 +1,40 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount, computed } from 'vue';
-
-const API_URL = 'http://localhost:8080';
+import { API_URL, apiFetch, getToken } from '@/service/api';
 
 const logs = ref([]);
 const isConnected = ref(false);
 const connectionStatus = ref('Disconnected');
 const autoScroll = ref(true);
-const maxLogs = ref(100);
+const maxLogs = ref(150);
 const pollingInterval = ref(2000);
 const eventFilter = ref('');
 const agentFilter = ref('');
 const isPaused = ref(false);
 
 let pollingTimer = null;
+let eventSource = null;
 
 const logStats = computed(() => ({
     total: logs.value.length,
-    errors: logs.value.filter(l => l.event === 'ERROR').length,
-    warnings: logs.value.filter(l => l.event === 'WARNING').length,
-    bash: logs.value.filter(l => l.event === 'BASH').length
+    errors: logs.value.filter(l => l.severity === 'critical' || l.severity === 'high' || l.event === 'suspicious_process').length,
+    warnings: logs.value.filter(l => l.severity === 'medium' || l.event === 'suspicious_dns_query' || l.event === 'persistence_change').length,
+    bash: logs.value.filter(l => l.event === 'process_created' || l.event === 'BASH').length
 }));
 
 async function fetchLatestLogs() {
     if (isPaused.value) return;
-    
     try {
         const lastLogId = logs.value.length > 0 ? logs.value[0].id : 0;
         let queryParams = `?since_id=${lastLogId}`;
         if (eventFilter.value) queryParams += `&event=${eventFilter.value}`;
         if (agentFilter.value) queryParams += `&agent_id=${agentFilter.value}`;
         
-        const response = await fetch(`${API_URL}/logs/latest${queryParams}`);
+        const response = await apiFetch(`/logs/latest${queryParams}`);
         const data = await response.json();
         
         if (data.data && data.data.length > 0) {
-            logs.value = [...data.data, ...logs.value];
-            if (logs.value.length > maxLogs.value) {
-                logs.value = logs.value.slice(0, maxLogs.value);
-            }
+            logs.value = [...data.data, ...logs.value].slice(0, maxLogs.value);
             if (autoScroll.value) scrollToLatest();
         }
         
@@ -55,14 +51,48 @@ async function fetchLatestLogs() {
 
 function startPolling() {
     isConnected.value = true;
-    connectionStatus.value = 'Connecting...';
+    connectionStatus.value = 'Connecting (SSE)...';
     isPaused.value = false;
-    if (pollingTimer) clearInterval(pollingTimer);
     fetchLatestLogs();
-    pollingTimer = setInterval(fetchLatestLogs, pollingInterval.value);
+
+    if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+    }
+    const token = encodeURIComponent(getToken());
+    eventSource = new EventSource(`${API_URL}/events/logs?token=${token}`);
+    eventSource.onopen = () => {
+        isConnected.value = true;
+        connectionStatus.value = 'Live (SSE)';
+    };
+    eventSource.onmessage = (ev) => {
+        if (isPaused.value) return;
+        try {
+            const parsed = JSON.parse(ev.data);
+            if (parsed.type === 'log' && parsed.data) {
+                const l = parsed.data;
+                if (eventFilter.value && l.event !== eventFilter.value) return;
+                if (agentFilter.value && String(l.agent_id) !== String(agentFilter.value)) return;
+                if (!logs.value.some(existing => existing.id === l.id)) {
+                    logs.value = [l, ...logs.value].slice(0, maxLogs.value);
+                    if (autoScroll.value) scrollToLatest();
+                }
+            }
+        } catch (e) {}
+    };
+    eventSource.onerror = () => {
+        connectionStatus.value = 'Polling Fallback';
+        if (!pollingTimer) {
+            pollingTimer = setInterval(fetchLatestLogs, pollingInterval.value);
+        }
+    };
 }
 
 function stopPolling() {
+    if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+    }
     if (pollingTimer) {
         clearInterval(pollingTimer);
         pollingTimer = null;
@@ -116,10 +146,10 @@ function getEventConfig(event) {
             icon: 'pi-exclamation-triangle'
         },
         'INFO': { 
-            bg: 'rgba(6, 182, 212, 0.15)', 
-            border: 'rgba(6, 182, 212, 0.4)',
+            bg: 'rgba(203, 112, 135, 0.15)', 
+            border: 'rgba(203, 112, 135, 0.4)',
             text: 'rgb(34, 211, 238)',
-            glow: 'rgba(6, 182, 212, 0.3)',
+            glow: 'rgba(203, 112, 135, 0.3)',
             icon: 'pi-info-circle'
         },
         'BASH': { 
@@ -689,7 +719,7 @@ onBeforeUnmount(() => {
     height: 5rem;
     margin: 0 auto 1.5rem;
     border-radius: 50%;
-    background: rgba(6, 182, 212, 0.1);
+    background: rgba(203, 112, 135, 0.1);
     display: flex;
     align-items: center;
     justify-content: center;

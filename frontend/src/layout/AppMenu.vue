@@ -7,6 +7,7 @@ const model = ref([
         label: 'MONITORING',
         items: [
             { label: 'Dashboard', icon: 'pi pi-fw pi-th-large', to: '/' },
+            { label: 'Alerts & Rules', icon: 'pi pi-fw pi-shield', to: '/alerts' },
             { label: 'Live Monitor', icon: 'pi pi-fw pi-eye', to: '/live', badge: 'LIVE' },
             { label: 'Log History', icon: 'pi pi-fw pi-history', to: '/logs' }
         ]
@@ -14,7 +15,8 @@ const model = ref([
     {
         label: 'ENDPOINTS',
         items: [
-            { label: 'Agents', icon: 'pi pi-fw pi-server', to: '/agents' }
+            { label: 'Agents', icon: 'pi pi-fw pi-server', to: '/agents' },
+            { label: 'File Manager', icon: 'pi pi-fw pi-folder-open', to: '/files' }
         ]
     },
     {

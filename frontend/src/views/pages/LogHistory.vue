@@ -1,7 +1,6 @@
 <script setup>
 import { ref, onMounted, computed } from 'vue';
-
-const API_URL = 'http://localhost:8080';
+import { apiFetch } from '@/service/api';
 
 const FilterMatchMode = {
     EQUALS: 'equals',
@@ -27,14 +26,24 @@ const filters = ref({
     date_range: { value: null, matchMode: FilterMatchMode.DATE_RANGE }
 });
 
-const eventTypes = ref(['ERROR', 'WARNING', 'INFO', 'BASH', 'COMMAND', 'CONNECTION']);
+const eventTypes = ref([
+    'file_event',
+    'process_created',
+    'suspicious_process',
+    'suspicious_commandline',
+    'suspicious_dns_query',
+    'external_network_connection',
+    'persistence_change',
+    'usb_storage_connected',
+    'user_login'
+]);
 
 const logStats = computed(() => {
     return {
         total: totalRecords.value,
-        errors: logs.value.filter(l => l.event === 'ERROR').length,
-        warnings: logs.value.filter(l => l.event === 'WARNING').length,
-        info: logs.value.filter(l => l.event === 'INFO').length
+        errors: logs.value.filter(l => l.severity === 'critical' || l.severity === 'high').length,
+        warnings: logs.value.filter(l => l.severity === 'medium').length,
+        info: logs.value.filter(l => l.severity === 'low' || !l.severity).length
     };
 });
 
@@ -54,7 +63,7 @@ async function loadLogs() {
             if (endDate) params.append('end_date', endDate.toISOString());
         }
 
-        const response = await fetch(`${API_URL}/logs?${params.toString()}`);
+        const response = await apiFetch(`/logs?${params.toString()}`);
         const data = await response.json();
         
         logs.value = data.data || [];
@@ -121,7 +130,7 @@ function getEventConfig(event) {
         },
         'INFO': { 
             bg: 'bg-cyan-500/10', 
-            text: 'text-cyan-400', 
+            text: 'text-[#CB7087]', 
             border: 'border-cyan-500/30',
             icon: 'pi-info-circle'
         },
@@ -173,7 +182,7 @@ onMounted(() => {
         <div class="page-header">
             <div class="header-content">
                 <div class="header-title">
-                    <i class="pi pi-history text-cyan-400"></i>
+                    <i class="pi pi-history text-[#CB7087]"></i>
                     <div>
                         <h1>Log History</h1>
                         <p>Browse and analyze historical security events</p>

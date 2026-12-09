@@ -1,9 +1,8 @@
 <script setup>
-import { ref, onMounted, computed } from 'vue';
+import { ref, onMounted, computed, onUnmounted } from 'vue';
 import { useToast } from 'primevue/usetoast';
 import { FilterMatchMode } from '@primevue/core/api';
-
-const API_URL = 'http://localhost:8080';
+import { apiFetch, API_URL } from '@/service/api';
 
 const toast = useToast();
 const dt = ref();
@@ -31,6 +30,52 @@ const commandLoading = ref(false);
 const commandAgent = ref(null);
 let commandTimer = null;
 
+const processDialog = ref(false);
+const processAgent = ref(null);
+const processList = ref([]);
+const processLoading = ref(false);
+const processSearch = ref('');
+
+const quarantineDialog = ref(false);
+const quarantineAgent = ref(null);
+const quarantineItems = ref([]);
+
+const deployDialog = ref(false);
+const deployAgent = ref(null);
+const deployDestPath = ref('/tmp/payload');
+const deployFileInput = ref(null);
+
+const installDialog = ref(false);
+const installTarget = ref(null);
+const publicServerUrl = ref('');
+
+async function loadServerConfig() {
+    try {
+        const res = await fetch(`${API_URL}/config`);
+        if (res.ok) {
+            const data = await res.json();
+            if (data.public_url) {
+                publicServerUrl.value = data.public_url;
+            }
+        }
+    } catch (e) {}
+}
+
+function getInstallCommand(ag) {
+    if (!ag) return '';
+    const srv = (ag.server_url || API_URL).replace(/\/+$/, '');
+    if (ag.os === 'windows') {
+        return `irm ${srv}/agents/${ag.id}/install.ps1 | iex`;
+    }
+    return `curl -sSL ${srv}/agents/${ag.id}/install | sudo bash`;
+}
+
+function copyInstallCommand(ag) {
+    const cmd = getInstallCommand(ag);
+    navigator.clipboard.writeText(cmd);
+    toast.add({ severity: 'success', summary: 'Copied', detail: 'One-line install command copied to clipboard', life: 3000 });
+}
+
 const operatingSystems = ref([
     { label: 'Linux', value: 'linux' },
     { label: 'Windows', value: 'windows' },
@@ -56,7 +101,7 @@ const agentStats = computed(() => {
 async function loadAgents() {
     loading.value = true;
     try {
-        const response = await fetch(`${API_URL}/agents`);
+        const response = await apiFetch('/agents');
         if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
         const data = await response.json();
         
@@ -112,7 +157,13 @@ function getFileIcon(filename) {
 }
 
 function openNew() {
-    agent.value = { name: '', os: null, status: 'unknown', description: '' };
+    agent.value = {
+        name: '',
+        os: null,
+        status: 'offline',
+        server_url: publicServerUrl.value || (API_URL.startsWith('http') ? API_URL : `${window.location.protocol}//${window.location.hostname}:8080`),
+        description: ''
+    };
     submitted.value = false;
     agentDialog.value = true;
 }
@@ -129,21 +180,33 @@ async function saveAgent() {
             const agentData = {
                 name: agent.value.name,
                 os: agent.value.os.value || agent.value.os,
-                status: agent.value.status?.value || agent.value.status || 'unknown',
+                status: agent.value.status?.value || agent.value.status || 'offline',
+                server_url: agent.value.server_url || API_URL,
                 description: agent.value.description || ''
             };
 
             if (agent.value.id) {
-                toast.add({ severity: 'warn', summary: 'Warning', detail: 'Update API not implemented yet', life: 3000 });
+                await apiFetch(`/agents/${agent.value.id}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: agentData.name, description: agentData.description })
+                });
+                toast.add({ severity: 'success', summary: 'Updated', detail: 'Agent updated', life: 2500 });
+                await loadAgents();
             } else {
-                const response = await fetch(`${API_URL}/agents`, {
+                const response = await apiFetch('/agents', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(agentData)
                 });
                 if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
-                toast.add({ severity: 'success', summary: 'Success', detail: 'Agent created successfully', life: 3000 });
+                const created = await response.json();
+                toast.add({ severity: 'success', summary: 'Success', detail: 'Agent created — copy the one-liner to install', life: 3500 });
                 await loadAgents();
+                if (created.data) {
+                    installTarget.value = created.data;
+                    installDialog.value = true;
+                }
             }
             agentDialog.value = false;
             agent.value = {};
@@ -166,7 +229,7 @@ function confirmDeleteAgent(ag) {
 
 async function deleteAgent() {
     try {
-        const response = await fetch(`${API_URL}/agents/${agent.value.id}`, { method: 'DELETE' });
+        const response = await apiFetch(`/agents/${agent.value.id}`, { method: 'DELETE' });
         if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
         await loadAgents();
         deleteAgentDialog.value = false;
@@ -185,7 +248,7 @@ function confirmDeleteSelected() {
 async function deleteSelectedAgents() {
     try {
         for (const ag of selectedAgents.value) {
-            const response = await fetch(`${API_URL}/agents/${ag.id}`, { method: 'DELETE' });
+            const response = await apiFetch(`/agents/${ag.id}`, { method: 'DELETE' });
             if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
         }
         await loadAgents();
@@ -209,9 +272,9 @@ function downloadAgent(ag) {
 }
 
 function installAgent(ag) {
-    const installCmd = `curl -sSL ${API_URL}/agents/${ag.id}/install | sudo bash`;
-    navigator.clipboard.writeText(installCmd);
-    toast.add({ severity: 'success', summary: 'Copied', detail: 'Installation command copied to clipboard', life: 3000 });
+    installTarget.value = ag;
+    installDialog.value = true;
+    copyInstallCommand(ag);
 }
 
 function exportCSV() {
@@ -223,7 +286,7 @@ async function viewFiles(ag) {
     filesDialog.value = true;
     filesLoading.value = true;
     try {
-        const response = await fetch(`${API_URL}/files?agent_id=${ag.id}`);
+        const response = await apiFetch(`/files?agent_id=${ag.id}`);
         if (!response.ok) throw new Error(`HTTP error! Status: ${response.status}`);
         const data = await response.json();
         // Server might return data.data or a direct array
@@ -261,7 +324,7 @@ function closeCommandDialog() {
 async function loadCommandOutputs() {
     if (!commandAgent.value) return;
     try {
-        const response = await fetch(`${API_URL}/output?agent_id=${commandAgent.value.id}`);
+        const response = await apiFetch(`/output?agent_id=${commandAgent.value.id}`);
         if (!response.ok) return;
         const data = await response.json();
         commandOutputs.value = data.data || [];
@@ -274,7 +337,7 @@ async function executeCommand(cmdStr) {
     
     commandLoading.value = true;
     try {
-        const response = await fetch(`${API_URL}/command`, {
+        const response = await apiFetch('/command', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -297,6 +360,7 @@ async function executeCommand(cmdStr) {
 let agentTimer = null;
 
 onMounted(() => {
+    loadServerConfig();
     loadAgents();
     // Auto-refresh agents list to keep healthchecks accurate
     agentTimer = setInterval(() => {
@@ -304,7 +368,97 @@ onMounted(() => {
     }, 15000);
 });
 
-import { onUnmounted } from 'vue';
+async function openProcessesDialog(ag) {
+    processAgent.value = ag;
+    processList.value = [];
+    processDialog.value = true;
+    await refreshProcesses();
+}
+
+async function refreshProcesses() {
+    if (!processAgent.value) return;
+    processLoading.value = true;
+    try {
+        await apiFetch('/command', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ agent_id: processAgent.value.id, command: 'ps', arguments: '' })
+        });
+        setTimeout(async () => {
+            try {
+                const res = await apiFetch(`/output?agent_id=${processAgent.value.id}`);
+                const data = await res.json();
+                const psOut = (data.data || []).find(o => o.given_command === 'ps' || o.given_command === 'processes');
+                if (psOut && psOut.output) {
+                    processList.value = JSON.parse(psOut.output);
+                }
+            } catch (e) {
+            } finally {
+                processLoading.value = false;
+            }
+        }, 1200);
+    } catch (e) {
+        processLoading.value = false;
+    }
+}
+
+async function sendProcessAction(pid, action) {
+    if (!processAgent.value) return;
+    await apiFetch('/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: processAgent.value.id, command: `${action} ${pid}`, arguments: '' })
+    });
+    toast.add({ severity: 'warn', summary: 'Action Sent', detail: `${action} ${pid} queued`, life: 2500 });
+    setTimeout(refreshProcesses, 1000);
+}
+
+async function toggleHostIsolation(ag) {
+    const cmd = ag.isolated ? 'unisolate-host' : 'isolate-host';
+    await apiFetch('/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agent_id: ag.id, command: cmd, arguments: '' })
+    });
+    toast.add({ severity: ag.isolated ? 'info' : 'warn', summary: 'Containment', detail: `${cmd} queued for ${ag.name}`, life: 3000 });
+}
+
+async function openQuarantineDialog(ag) {
+    quarantineAgent.value = ag;
+    quarantineDialog.value = true;
+    const res = await apiFetch(`/quarantine?agent_id=${ag.id}`);
+    const data = await res.json();
+    quarantineItems.value = data.data || [];
+}
+
+async function restoreQuarantineItem(item) {
+    await apiFetch(`/quarantine/${item.id}/restore`, { method: 'POST' });
+    item.status = 'restored';
+    toast.add({ severity: 'success', summary: 'Restored', detail: `Restore queued for ${item.original_path}`, life: 3000 });
+}
+
+function openDeployDialog(ag) {
+    deployAgent.value = ag;
+    deployDestPath.value = '/tmp/payload';
+    deployDialog.value = true;
+}
+
+async function submitDeploy() {
+    const fileEl = deployFileInput.value;
+    if (!fileEl || !fileEl.files || !fileEl.files[0] || !deployAgent.value) return;
+    const fd = new FormData();
+    fd.append('file', fileEl.files[0]);
+    fd.append('agent_id', String(deployAgent.value.id));
+    fd.append('dest_path', deployDestPath.value);
+    const res = await apiFetch('/deploy', { method: 'POST', body: fd });
+    if (res.ok) {
+        toast.add({ severity: 'success', summary: 'Deployed', detail: 'File deploy queued to agent', life: 3000 });
+        deployDialog.value = false;
+    } else {
+        toast.add({ severity: 'error', summary: 'Error', detail: 'Deploy failed', life: 3000 });
+    }
+}
+
 onUnmounted(() => {
     if (agentTimer) clearInterval(agentTimer);
     if (commandTimer) clearInterval(commandTimer);
@@ -316,7 +470,7 @@ onUnmounted(() => {
         <div class="page-header">
             <div class="header-content">
                 <div class="header-title">
-                    <i class="pi pi-server text-cyan-400"></i>
+                    <i class="pi pi-server text-[#CB7087]"></i>
                     <div>
                         <h1>Endpoint Agents</h1>
                         <p>Manage and monitor EDR agents across your infrastructure</p>
@@ -483,7 +637,9 @@ onUnmounted(() => {
                                 <i :class="getOsIcon(slotProps.data.os)"></i>
                             </div>
                             <div class="agent-name-info">
-                                <span class="agent-name">{{ slotProps.data.name }}</span>
+                                <router-link :to="`/agents/${slotProps.data.id}`" class="agent-name hover:text-sky-400 transition">
+                                    {{ slotProps.data.name }}
+                                </router-link>
                                 <span class="agent-desc">{{ slotProps.data.description || 'No description' }}</span>
                             </div>
                         </div>
@@ -499,11 +655,23 @@ onUnmounted(() => {
                     </template>
                 </Column>
                 
-                <Column field="status" header="Status" sortable style="min-width: 8rem">
+                <Column field="status" header="Status" sortable style="min-width: 10rem">
                     <template #body="slotProps">
-                        <div class="status-badge" :class="getStatusClass(slotProps.data.status)">
-                            <span class="status-dot"></span>
-                            <span>{{ slotProps.data.status }}</span>
+                        <div class="flex items-center gap-2">
+                            <div class="status-badge" :class="getStatusClass(slotProps.data.status)">
+                                <span class="status-dot"></span>
+                                <span>{{ slotProps.data.status }}</span>
+                            </div>
+                            <span v-if="slotProps.data.isolated" class="px-2 py-0.5 rounded bg-red-500/20 text-red-400 text-xs font-bold">ISOLATED</span>
+                        </div>
+                    </template>
+                </Column>
+
+                <Column header="Telemetry" style="min-width: 12rem">
+                    <template #body="slotProps">
+                        <div class="text-xs font-mono text-[#6E565F] space-y-0.5">
+                            <div>IP: {{ slotProps.data.ip_address || '—' }}</div>
+                            <div>CPU {{ (slotProps.data.cpu_usage || 0).toFixed(0) }}% | RAM {{ (slotProps.data.mem_usage || 0).toFixed(0) }}%</div>
                         </div>
                     </template>
                 </Column>
@@ -524,6 +692,38 @@ onUnmounted(() => {
                                 rounded 
                                 @click="openCommandDialog(slotProps.data)" 
                                 v-tooltip.top="'Command Shell'"
+                            />
+                            <Button 
+                                icon="pi pi-list" 
+                                severity="info" 
+                                text 
+                                rounded 
+                                @click="openProcessesDialog(slotProps.data)" 
+                                v-tooltip.top="'Live Processes'"
+                            />
+                            <Button 
+                                icon="pi pi-shield" 
+                                :severity="slotProps.data.isolated ? 'warn' : 'danger'" 
+                                text 
+                                rounded 
+                                @click="toggleHostIsolation(slotProps.data)" 
+                                v-tooltip.top="slotProps.data.isolated ? 'Unisolate Host' : 'Isolate Host'"
+                            />
+                            <Button 
+                                icon="pi pi-lock" 
+                                severity="warn" 
+                                text 
+                                rounded 
+                                @click="openQuarantineDialog(slotProps.data)" 
+                                v-tooltip.top="'Quarantine'"
+                            />
+                            <Button 
+                                icon="pi pi-upload" 
+                                severity="secondary" 
+                                text 
+                                rounded 
+                                @click="openDeployDialog(slotProps.data)" 
+                                v-tooltip.top="'Deploy File'"
                             />
                             <Button 
                                 icon="pi pi-folder-open" 
@@ -608,6 +808,16 @@ onUnmounted(() => {
                     />
                 </div>
                 
+                <div class="form-group">
+                    <label for="server_url">Server URL (Reachable by Endpoint)</label>
+                    <InputText 
+                        id="server_url" 
+                        v-model.trim="agent.server_url" 
+                        placeholder="http://192.168.1.10:8080"
+                    />
+                    <small class="text-xs text-[#6E565F]">Use your server's LAN/public IP if installing on another machine.</small>
+                </div>
+
                 <div class="form-group">
                     <label for="description">Description</label>
                     <Textarea 
@@ -729,6 +939,78 @@ onUnmounted(() => {
                 </div>
             </div>
         </Dialog>
+
+        <!-- One-Line Installer Dialog -->
+        <Dialog v-model:visible="installDialog" :style="{ width: '620px' }" header="One-Line Agent Installer" :modal="true">
+            <div v-if="installTarget" class="space-y-4">
+                <p class="text-sm text-[#2F2026]">
+                    Run this command on <strong>{{ installTarget.name }}</strong> ({{ installTarget.os }}) to download, install, and start the Silo EDR agent automatically:
+                </p>
+                <div class="p-3 rounded bg-[#FFF1E4] border border-[#EDBECA] font-mono text-xs text-[#CB7087] break-all select-all">
+                    {{ getInstallCommand(installTarget) }}
+                </div>
+                <div class="text-xs text-[#6E565F]">
+                    Direct binary URL: <span class="font-mono text-[#2F2026]">{{ (installTarget.server_url || API_URL).replace(/\/+$/, '') }}/agents/{{ installTarget.id }}/download</span>
+                </div>
+            </div>
+            <template #footer>
+                <Button label="Copy Command" icon="pi pi-copy" @click="copyInstallCommand(installTarget)" />
+                <Button label="Done" severity="secondary" text @click="installDialog = false" />
+            </template>
+        </Dialog>
+
+        <!-- Live Processes Dialog -->
+        <Dialog v-model:visible="processDialog" :style="{ width: '80%' }" :header="'Live Processes - ' + (processAgent ? processAgent.name : '')" :modal="true">
+            <div class="flex justify-between items-center mb-3 gap-3">
+                <InputText v-model="processSearch" placeholder="Filter by process name or cmdline..." class="w-80" />
+                <Button label="Refresh" icon="pi pi-refresh" size="small" :loading="processLoading" @click="refreshProcesses" />
+            </div>
+            <DataTable :value="processList.filter(p => !processSearch || (p.name + p.cmdline).toLowerCase().includes(processSearch.toLowerCase()))" :paginator="true" :rows="10" size="small">
+                <Column field="pid" header="PID" style="width: 5rem" />
+                <Column field="ppid" header="PPID" style="width: 5rem" />
+                <Column field="user" header="User" style="width: 8rem" />
+                <Column field="name" header="Name" style="width: 12rem" />
+                <Column field="cmdline" header="Command Line" />
+                <Column header="Actions" style="width: 10rem">
+                    <template #body="sp">
+                        <Button icon="pi pi-pause" severity="warn" text size="small" v-tooltip.top="'Suspend (SIGSTOP)'" @click="sendProcessAction(sp.data.pid, 'suspend')" />
+                        <Button icon="pi pi-times" severity="danger" text size="small" v-tooltip.top="'Kill (SIGKILL)'" @click="sendProcessAction(sp.data.pid, 'kill')" />
+                    </template>
+                </Column>
+            </DataTable>
+        </Dialog>
+
+        <!-- Quarantine Dialog -->
+        <Dialog v-model:visible="quarantineDialog" :style="{ width: '70%' }" :header="'Quarantine - ' + (quarantineAgent ? quarantineAgent.name : '')" :modal="true">
+            <DataTable :value="quarantineItems" size="small">
+                <Column field="original_path" header="Original Path" />
+                <Column field="sha256" header="SHA-256" />
+                <Column field="status" header="Status" style="width: 8rem" />
+                <Column header="Actions" style="width: 8rem">
+                    <template #body="sp">
+                        <Button v-if="sp.data.status === 'quarantined'" label="Restore" size="small" severity="success" outlined @click="restoreQuarantineItem(sp.data)" />
+                    </template>
+                </Column>
+            </DataTable>
+        </Dialog>
+
+        <!-- Deploy File Dialog -->
+        <Dialog v-model:visible="deployDialog" :style="{ width: '450px' }" :header="'Deploy File to ' + (deployAgent ? deployAgent.name : '')" :modal="true">
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-xs text-[#6E565F] mb-1">Select File</label>
+                    <input ref="deployFileInput" type="file" class="block w-full text-sm text-[#2F2026]" />
+                </div>
+                <div>
+                    <label class="block text-xs text-[#6E565F] mb-1">Destination Path on Endpoint</label>
+                    <InputText v-model="deployDestPath" class="w-full" />
+                </div>
+            </div>
+            <template #footer>
+                <Button label="Cancel" text @click="deployDialog = false" />
+                <Button label="Deploy" icon="pi pi-upload" @click="submitDeploy" />
+            </template>
+        </Dialog>
     </div>
 </template>
 
@@ -811,7 +1093,7 @@ onUnmounted(() => {
     font-size: 1rem;
 }
 
-.stat-icon.total { background: rgba(6, 182, 212, 0.1); color: rgb(6, 182, 212); }
+.stat-icon.total { background: rgba(203, 112, 135, 0.1); color: rgb(6, 182, 212); }
 .stat-icon.online { background: rgba(34, 197, 94, 0.1); color: rgb(34, 197, 94); }
 .stat-icon.offline { background: rgba(239, 68, 68, 0.1); color: rgb(239, 68, 68); }
 .stat-icon.linux { background: rgba(251, 146, 60, 0.1); color: rgb(251, 146, 60); }
@@ -893,7 +1175,7 @@ onUnmounted(() => {
     width: 2.25rem;
     height: 2.25rem;
     border-radius: 0.5rem;
-    background: rgba(6, 182, 212, 0.1);
+    background: rgba(203, 112, 135, 0.1);
     display: flex;
     align-items: center;
     justify-content: center;

@@ -5,28 +5,29 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
-
-	//
-	//"internal/goos"
+	"io"
 	"io/ioutil"
+	"log"
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
-
-	
-	"io"
-	"log"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -34,6 +35,11 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
 	"github.com/kardianos/service"
+	"github.com/shirou/gopsutil/cpu"
+	"github.com/shirou/gopsutil/disk"
+	"github.com/shirou/gopsutil/host"
+	"github.com/shirou/gopsutil/mem"
+	gopsutilnet "github.com/shirou/gopsutil/net"
 	"github.com/shirou/gopsutil/process"
 )
 
@@ -100,6 +106,7 @@ type TerminalActivity struct {
 }
 
 type Command struct {
+	ID        uint   `json:"id"`
 	Command   string `json:"command"`
 	Arguments string `json:"arguments"`
 }
@@ -118,13 +125,16 @@ const (
 )
 
 var (
-	
-	ServerURL = "http://localhost:8080"
-	AgentID   = "5"
-	backendURL string
-	OutputURL  string
-	uploadURL string
-	commandURL string
+	ServerURL      = "http://localhost:8080"
+	AgentID        = "5"
+	AgentKey       = ""
+	isHostIsolated = false
+	backendURL     string
+	OutputURL      string
+	uploadURL      string
+	commandURL     string
+	quarantineURL  string
+	eventsCmdURL   string
 )
 type eventCache struct {
 	lastEvents map[string]time.Time
@@ -192,17 +202,32 @@ func (p *Program) run() {
 
 	// Start all monitoring functions
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
-		go monitorFiles(agentID, get_paths(1))
-		fmt.Printf(get_paths(1))
-		go monitorFiles(agentID, get_paths(2))
-		  //go p.monitorProcesses(agentID)
+		fimPaths := []string{
+			get_paths(1),
+			get_paths(2),
+			"/etc/ssh",
+			"/etc/sudoers.d",
+			"/usr/local/bin",
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			fimPaths = append(fimPaths, filepath.Join(home, ".ssh"))
+		}
+		for _, wp := range fimPaths {
+			if strings.TrimSpace(wp) != "" {
+				if _, err := os.Stat(wp); err == nil {
+					go monitorFiles(agentID, wp)
+				}
+			}
+		}
+
+		go p.monitorProcesses(agentID)
 		go p.monitorNetworkConnections(agentID)
 		go p.monitorDNS(agentID)
+		go p.subscribeCommands(agentID)
 		go p.Getcommand(agentID)
-		//go p.detecterminal(agentID)
-		//go p.monitorBashHistory(agentID)
 		go p.monitorUSBDevices(agentID)
-		//go p.detectSuspiciousProcesses(agentID)
+		go p.detectSuspiciousProcesses(agentID)
+		go p.monitorPersistence(agentID)
 		go p.monitorUserBehavior(agentID)
 		go p.monitorHealth(agentID)
 	}
@@ -243,14 +268,20 @@ func monitorFiles(agentID, path string) {
 			if event.Op&fsnotify.Create == fsnotify.Create || event.Op&fsnotify.Write == fsnotify.Write {
 				severity := determineSeverity(event)
 				if lastProcessed, exists := processedFiles[event.Name]; exists && time.Since(lastProcessed) < time.Second {
-					return // Skip logging if event is too recent
+					continue // Skip logging if event is too recent
 				}
+				fileHash := computeFileSHA256(event.Name)
 				log := Log{
 					AgentID:   agentID,
 					Timestamp: time.Now().Format(time.RFC3339),
 					Event:     "file_event",
 					Details:   fmt.Sprintf("File event: %s on %s", event.Op, event.Name),
 					Severity:  severity,
+					AdditionalData: map[string]interface{}{
+						"path":   event.Name,
+						"op":     event.Op.String(),
+						"sha256": fileHash,
+					},
 				}
 
 				sendLog(log)
@@ -264,9 +295,19 @@ func monitorFiles(agentID, path string) {
 
 // Process Monitoring Functions
 func (p *Program) monitorProcesses(agentID string) {
-	lastCheck := make(map[int32]time.Time)
+	seenPIDs := make(map[int32]int64) // pid -> createTime
+
+	// Seed initial processes so we don't flood on startup
+	if procs, err := process.Processes(); err == nil {
+		for _, proc := range procs {
+			if ct, err := proc.CreateTime(); err == nil {
+				seenPIDs[proc.Pid] = ct
+			}
+		}
+	}
 
 	for {
+		time.Sleep(2 * time.Second)
 		processes, err := process.Processes()
 		if err != nil {
 			continue
@@ -278,31 +319,39 @@ func (p *Program) monitorProcesses(agentID string) {
 				continue
 			}
 
-			lastCheckTime, exists := lastCheck[proc.Pid]
-			procCreateTime := time.Unix(createTime/1000, 0)
-
-			if !exists || procCreateTime.After(lastCheckTime) {
-				name, _ := proc.Name()
-				cmdline, _ := proc.Cmdline()
-				username, _ := proc.Username()
-
-				log := Log{
-					AgentID:   agentID,
-					Timestamp: time.Now().Format(time.RFC3339),
-					Event:     "process_created",
-					Details:   fmt.Sprintf("New process: %s (PID: %d) by user: %s", name, proc.Pid, username),
-					AdditionalData: map[string]interface{}{
-						"process_name": name,
-						"pid":          proc.Pid,
-						"command":      cmdline,
-						"user":         username,
-					},
-				}
-				sendLog(log)
-				lastCheck[proc.Pid] = time.Now()
+			if prevCT, exists := seenPIDs[proc.Pid]; exists && prevCT == createTime {
+				continue
 			}
+			seenPIDs[proc.Pid] = createTime
+
+			name, _ := proc.Name()
+			cmdline, _ := proc.Cmdline()
+			username, _ := proc.Username()
+			ppid, _ := proc.Ppid()
+			exePath, _ := proc.Exe()
+
+			sev := "low"
+			if strings.HasPrefix(exePath, "/tmp/") || strings.HasPrefix(exePath, "/dev/shm/") {
+				sev = "high"
+			}
+
+			log := Log{
+				AgentID:   agentID,
+				Timestamp: time.Now().Format(time.RFC3339),
+				Event:     "process_created",
+				Details:   fmt.Sprintf("New process: %s (PID: %d, PPID: %d, User: %s) %s", name, proc.Pid, ppid, username, cmdline),
+				Severity:  sev,
+				AdditionalData: map[string]interface{}{
+					"process_name": name,
+					"pid":          proc.Pid,
+					"ppid":         ppid,
+					"exe":          exePath,
+					"command":      cmdline,
+					"user":         username,
+				},
+			}
+			sendLog(log)
 		}
-		time.Sleep(1 * time.Second)
 	}
 }
 
@@ -563,8 +612,9 @@ func isRandomLookingDomain(domain string) bool {
 	return numberCount > 5
 }
 
-// Detect suspicious processes
+// Detect suspicious processes (deduplicated with eventCache)
 func (p *Program) detectSuspiciousProcesses(agentID string) {
+	cache := newEventCache()
 	for {
 		processes, _ := process.Processes()
 		for _, proc := range processes {
@@ -575,42 +625,108 @@ func (p *Program) detectSuspiciousProcesses(agentID string) {
 
 			cmdline, _ := proc.Cmdline()
 
-			// Check for suspicious process names
 			for _, suspiciousName := range suspiciousProcessNames {
 				if strings.Contains(strings.ToLower(name), suspiciousName) {
+					key := fmt.Sprintf("proc_%d_%s", proc.Pid, suspiciousName)
+					if !cache.shouldLog(key) {
+						continue
+					}
 					suspicious := SuspiciousProcess{
 						PID:         proc.Pid,
 						Name:        name,
 						CommandLine: cmdline,
 					}
-
-					log := Log{
+					sendLog(Log{
 						AgentID:        agentID,
 						Timestamp:      time.Now().Format(time.RFC3339),
 						Event:          "suspicious_process",
 						Details:        fmt.Sprintf("Suspicious process detected: %s (PID: %d)", name, proc.Pid),
-						Severity:       "high",
+						Severity:       "critical",
 						AdditionalData: suspicious,
-					}
-					sendLog(log)
+					})
 				}
 			}
 
-			// Check for suspicious command line patterns
 			for _, pattern := range suspiciousCommandPatterns {
 				if strings.Contains(strings.ToLower(cmdline), pattern) {
-					log := Log{
+					key := fmt.Sprintf("cmd_%d_%s", proc.Pid, pattern)
+					if !cache.shouldLog(key) {
+						continue
+					}
+					sendLog(Log{
 						AgentID:   agentID,
 						Timestamp: time.Now().Format(time.RFC3339),
 						Event:     "suspicious_commandline",
-						Details:   fmt.Sprintf("Suspicious command line in process %s: %s", name, cmdline),
-						Severity:  "medium",
-					}
-					sendLog(log)
+						Details:   fmt.Sprintf("Suspicious command line in process %s (PID: %d): %s", name, proc.Pid, cmdline),
+						Severity:  "high",
+					})
 				}
 			}
 		}
 		time.Sleep(10 * time.Second)
+	}
+}
+
+// monitorPersistence watches systemd units, cron jobs, and authorized_keys for tampering.
+func (p *Program) monitorPersistence(agentID string) {
+	hashes := make(map[string]string)
+	watchTargets := []string{
+		"/etc/crontab",
+		"/etc/ld.so.preload",
+		"/etc/sudoers",
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		watchTargets = append(watchTargets, filepath.Join(home, ".ssh/authorized_keys"), filepath.Join(home, ".bashrc"))
+	}
+
+	collectFiles := func() []string {
+		var files []string
+		files = append(files, watchTargets...)
+		for _, dir := range []string{"/etc/cron.d", "/etc/systemd/system"} {
+			if matches, err := filepath.Glob(filepath.Join(dir, "*")); err == nil {
+				files = append(files, matches...)
+			}
+		}
+		return files
+	}
+
+	// Baseline hashes
+	for _, f := range collectFiles() {
+		if h := computeFileSHA256(f); h != "" {
+			hashes[f] = h
+		}
+	}
+
+	for {
+		time.Sleep(15 * time.Second)
+		for _, f := range collectFiles() {
+			h := computeFileSHA256(f)
+			if h == "" {
+				continue
+			}
+			prev, exists := hashes[f]
+			if !exists {
+				hashes[f] = h
+				sendLog(Log{
+					AgentID:   agentID,
+					Timestamp: time.Now().Format(time.RFC3339),
+					Event:     "persistence_change",
+					Details:   fmt.Sprintf("New persistence file detected: %s (SHA256: %s)", f, h),
+					Severity:  "high",
+					AdditionalData: map[string]string{"path": f, "sha256": h, "change": "created"},
+				})
+			} else if prev != h {
+				hashes[f] = h
+				sendLog(Log{
+					AgentID:   agentID,
+					Timestamp: time.Now().Format(time.RFC3339),
+					Event:     "persistence_change",
+					Details:   fmt.Sprintf("Persistence file modified: %s (SHA256: %s)", f, h),
+					Severity:  "high",
+					AdditionalData: map[string]string{"path": f, "sha256": h, "change": "modified"},
+				})
+			}
+		}
 	}
 }
 
@@ -703,20 +819,37 @@ func (p *Program) monitorUserBehavior(agentID string) {
 	}
 }
 
-// Ping server healthcheck endpoint
+// Ping server healthcheck endpoint with live system telemetry
 func (p *Program) monitorHealth(agentid string) {
+	sendHeartbeat := func() {
+		payload := collectTelemetry(agentid)
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		req, err := http.NewRequest(http.MethodPost, ServerURL+"/health?agent_id="+agentid, bytes.NewBuffer(data))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if AgentKey != "" {
+			req.Header.Set("X-Agent-Key", AgentKey)
+		}
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}
+
+	sendHeartbeat()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-
-	healthURL := fmt.Sprintf("%s/health?agent_id=%s", ServerURL, agentid)
 
 	for {
 		select {
 		case <-ticker.C:
-			resp, err := http.Get(healthURL)
-			if err == nil {
-				resp.Body.Close()
-			}
+			sendHeartbeat()
 		case <-p.exit:
 			return
 		}
@@ -727,23 +860,75 @@ func (p *Program) monitorHealth(agentid string) {
 //RUN COMMANDS RETRIEVE FROM SERVER
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// subscribeCommands listens for instant commands over SSE.
+func (p *Program) subscribeCommands(agentid string) {
+	for {
+		select {
+		case <-p.exit:
+			return
+		default:
+		}
+
+		req, err := http.NewRequest(http.MethodGet, eventsCmdURL+"?agent_id="+agentid, nil)
+		if err != nil {
+			time.Sleep(5 * time.Second)
+			continue
+		}
+		if AgentKey != "" {
+			req.Header.Set("X-Agent-Key", AgentKey)
+		}
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			time.Sleep(5 * time.Second)
+			continue
+		}
+
+		scanner := bufio.NewScanner(resp.Body)
+		var eventType string
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "event:") {
+				eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			} else if strings.HasPrefix(line, "data:") && eventType == "command" {
+				raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				var cmd Command
+				if err := json.Unmarshal([]byte(raw), &cmd); err == nil && cmd.Command != "" {
+					go p.executeAgentCommand(agentid, cmd)
+				}
+				eventType = ""
+			}
+		}
+		resp.Body.Close()
+		time.Sleep(3 * time.Second)
+	}
+}
+
 func (p *Program) Getcommand(agentid string) {
-	ticker := time.NewTicker(2 * time.Second) // Optimized for near real-time execution speeds
+	ticker := time.NewTicker(5 * time.Second) // Fallback polling alongside SSE
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			
 			u := fmt.Sprintf("%s?agent_id=%s", commandURL, agentid)
-			resp, err := http.Get(u)
+			req, err := http.NewRequest(http.MethodGet, u, nil)
+			if err != nil {
+				continue
+			}
+			if AgentKey != "" {
+				req.Header.Set("X-Agent-Key", AgentKey)
+			}
+
+			client := &http.Client{Timeout: 10 * time.Second}
+			resp, err := client.Do(req)
 			if err != nil {
 				log.Printf("Failed to get command: %v", err)
 				continue
 			}
-			defer resp.Body.Close()
 
 			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
 			if err != nil {
 				log.Printf("Failed to read command: %v", err)
 				continue
@@ -755,61 +940,172 @@ func (p *Program) Getcommand(agentid string) {
 				continue
 			}
 
-			if len(response.Data) == 0 {
-				continue // No commands to execute
-			}
-
-			command := response.Data[0]
-			if command.Command == "" {
-				log.Printf("Empty command received")
-				continue
-			}
-
-			// Check for special commands
-			if command.Command == "snap" || command.Command == "screenshot" {
-				// Handle screenshot command
-				screenshotPath, err := takeScreenshot(agentid)
-				if err != nil {
-					log.Printf("Failed to take screenshot: %v", err)
-					continue
+			for _, command := range response.Data {
+				if command.Command != "" {
+					p.executeAgentCommand(agentid, command)
 				}
-
-				// Send the screenshot
-				err = sendScreenshot(agentid, screenshotPath)
-				if err != nil {
-					log.Printf("Failed to send screenshot: %v", err)
-				}
-
-				// Clean up the temporary file
-				os.Remove(screenshotPath)
-				continue
 			}
+		case <-p.exit:
+			return
+		}
+	}
+}
 
-			// Check for "send" command to send files
-			if command.Command == "send" {
-				output, err := sendFilesFromCurrentDirectory(agentid)
-				if err != nil {
-					log.Printf("Failed to send files: %v", err)
+func (p *Program) executeAgentCommand(agentid string, command Command) {
+	// Check for special commands
+	if command.Command == "snap" || command.Command == "screenshot" {
+		screenshotPath, err := takeScreenshot(agentid)
+		if err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Failed to take screenshot: %v", err)})
+			return
+		}
+		if err = sendScreenshot(agentid, screenshotPath); err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Failed to send screenshot: %v", err)})
+		} else {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Screenshot captured and uploaded"})
+		}
+		os.Remove(screenshotPath)
+		return
+	}
 
-					// Send error as output
-					out := Output{
-						AgentID:       agentid,
-						Given_command: command.Command,
-						Output:        fmt.Sprintf("Error sending files: %v", err),
-					}
-					sendOutput(out)
-					continue
-				}
-
-				// Send success output
-				out := Output{
-					AgentID:       agentid,
-					Given_command: command.Command,
-					Output:        output,
-				}
-				sendOutput(out)
-				continue
+	if command.Command == "record-screen" || strings.HasPrefix(command.Command, "record-screen ") {
+		secs := 10
+		if parts := strings.Fields(command.Command); len(parts) >= 2 {
+			if parsed, err := strconv.Atoi(parts[1]); err == nil && parsed > 0 && parsed <= 120 {
+				secs = parsed
 			}
+		}
+		msg := recordScreenAndUpload(agentid, secs)
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if command.Command == "browse" || strings.HasPrefix(command.Command, "browse ") {
+		targetDir := currentWorkingDir
+		if strings.HasPrefix(command.Command, "browse ") {
+			targetDir = strings.TrimSpace(strings.TrimPrefix(command.Command, "browse "))
+			if targetDir == "" {
+				targetDir = currentWorkingDir
+			}
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: listDirectoryJSON(targetDir)})
+		return
+	}
+
+	if command.Command == "send" {
+		output, err := sendFilesFromCurrentDirectory(agentid)
+		if err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Error sending files: %v", err)})
+			return
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: output})
+		return
+	}
+
+	if command.Command == "ps" || command.Command == "processes" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: getProcessListJSON()})
+		return
+	}
+
+	if command.Command == "sockets" || command.Command == "netstat" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: getSocketsJSON()})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "kill ") {
+		pidStr := strings.TrimSpace(strings.TrimPrefix(command.Command, "kill "))
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Invalid PID: " + pidStr})
+			return
+		}
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Failed to kill PID %d: %v", pid, err)})
+		} else {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Terminated process PID %d (SIGKILL)", pid)})
+		}
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "suspend ") {
+		pidStr := strings.TrimSpace(strings.TrimPrefix(command.Command, "suspend "))
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Invalid PID: " + pidStr})
+			return
+		}
+		if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Failed to suspend PID %d: %v", pid, err)})
+		} else {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Suspended process PID %d (SIGSTOP)", pid)})
+		}
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "resume ") {
+		pidStr := strings.TrimSpace(strings.TrimPrefix(command.Command, "resume "))
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Invalid PID: " + pidStr})
+			return
+		}
+		if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Failed to resume PID %d: %v", pid, err)})
+		} else {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Resumed process PID %d (SIGCONT)", pid)})
+		}
+		return
+	}
+
+	if command.Command == "isolate-host" {
+		msg := isolateHostNetwork()
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if command.Command == "unisolate-host" {
+		msg := unisolateHostNetwork()
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "fetch ") {
+		parts := strings.Fields(strings.TrimPrefix(command.Command, "fetch "))
+		if len(parts) < 1 {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Usage: fetch <url> [dest_path]"})
+			return
+		}
+		fileURL := parts[0]
+		destPath := filepath.Join(currentWorkingDir, filepath.Base(fileURL))
+		if len(parts) >= 2 {
+			destPath = parts[1]
+		}
+		msg := fetchFileFromServer(fileURL, destPath)
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "restore ") {
+		parts := strings.Fields(strings.TrimPrefix(command.Command, "restore "))
+		if len(parts) < 2 {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Usage: restore <quarantine_path> <original_path> [mode]"})
+			return
+		}
+		qPath, origPath := parts[0], parts[1]
+		mode := os.FileMode(0644)
+		if len(parts) >= 3 {
+			if parsed, err := strconv.ParseUint(parts[2], 8, 32); err == nil {
+				mode = os.FileMode(parsed)
+			}
+		}
+		if err := os.Rename(qPath, origPath); err != nil {
+			sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Failed to restore %s: %v", origPath, err)})
+			return
+		}
+		os.Chmod(origPath, mode)
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Restored %s with mode %o", origPath, mode)})
+		return
+	}
 
 			// Check for "cd" command to change directory
 			if strings.HasPrefix(command.Command, "cd ") {
@@ -828,7 +1124,7 @@ func (p *Program) Getcommand(agentid string) {
 							Output:        fmt.Sprintf("Error: Failed to get home directory: %v", err),
 						}
 						sendOutput(out)
-						continue
+						return
 					}
 					dirPath = homeDir
 				}
@@ -847,7 +1143,7 @@ func (p *Program) Getcommand(agentid string) {
 						Output:        fmt.Sprintf("Error: %v", err),
 					}
 					sendOutput(out)
-					continue
+					return
 				}
 
 				// Check if it's a directory
@@ -858,7 +1154,7 @@ func (p *Program) Getcommand(agentid string) {
 						Output:        fmt.Sprintf("Error: %s is not a directory", dirPath),
 					}
 					sendOutput(out)
-					continue
+					return
 				}
 
 				// Change the current working directory
@@ -871,7 +1167,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        fmt.Sprintf("Changed directory to: %s", currentWorkingDir),
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Check for "pwd" command to show current directory
@@ -882,7 +1178,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        currentWorkingDir,
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Check if this is a sudo command with a password
@@ -899,7 +1195,7 @@ func (p *Program) Getcommand(agentid string) {
 						Output:        fmt.Sprintf("Error: %v", err),
 					}
 					sendOutput(out)
-					continue
+					return
 				}
 
 				// Send the output
@@ -909,7 +1205,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        output,
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Check for "download" command to send a specific file
@@ -930,7 +1226,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        msg,
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Check for "chrome-history"
@@ -956,7 +1252,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        msg,
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Check for "webcam"
@@ -982,7 +1278,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        msg,
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Check for "delete" and "isolate"
@@ -1003,7 +1299,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        msg,
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			if strings.HasPrefix(command.Command, "isolate ") {
@@ -1012,7 +1308,13 @@ func (p *Program) Getcommand(agentid string) {
 				if !filepath.IsAbs(fileName) {
 					fileName = filepath.Join(currentWorkingDir, fileName)
 				}
-				
+
+				fileHash := computeFileSHA256(fileName)
+				origMode := "0644"
+				if info, statErr := os.Stat(fileName); statErr == nil {
+					origMode = fmt.Sprintf("%04o", info.Mode().Perm())
+				}
+
 				isolatedName := fileName + ".isolated"
 				err := os.Rename(fileName, isolatedName)
 				var msg string
@@ -1020,7 +1322,8 @@ func (p *Program) Getcommand(agentid string) {
 					msg = fmt.Sprintf("Failed to isolate %s: %v", fileName, err)
 				} else {
 					os.Chmod(isolatedName, 0000)
-					msg = fmt.Sprintf("Isolated %s to %s with permissions 000", fileName, isolatedName)
+					recordQuarantineOnServer(agentid, fileName, isolatedName, fileHash, origMode)
+					msg = fmt.Sprintf("Isolated %s to %s (SHA256: %s, permissions: 000)", fileName, isolatedName, fileHash)
 				}
 				out := Output{
 					AgentID:       agentid,
@@ -1028,7 +1331,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        msg,
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Execute regular command with the correct working directory
@@ -1045,7 +1348,7 @@ func (p *Program) Getcommand(agentid string) {
 					Output:        fmt.Sprintf("Error: %v\n%s", err, string(output)),
 				}
 				sendOutput(out)
-				continue
+				return
 			}
 
 			// Prepare and send output
@@ -1057,11 +1360,6 @@ func (p *Program) Getcommand(agentid string) {
 			sendOutput(out)
 
 			log.Printf("Command output: %s", string(output))
-
-		case <-p.exit:
-			return
-		}
-	}
 }
 
 // Update the sendFilesFromCurrentDirectory function to use the tracked directory
@@ -1630,51 +1928,323 @@ func (p *Program) detecterminal(agentID string) {
 	fmt.Println("Bash history monitoring started")
 }
 
-func sendLog(log Log) {
-	logData, err := json.Marshal(log)
+func recordScreenAndUpload(agentID string, seconds int) string {
+	tmpfile, err := ioutil.TempFile("", "recording-*.mp4")
 	if err != nil {
-		fmt.Printf("Failed to serialize log: %v\n", err)
-		return
+		return fmt.Sprintf("Failed to create temp file: %v", err)
+	}
+	tmpPath := tmpfile.Name()
+	tmpfile.Close()
+	defer os.Remove(tmpPath)
+
+	display := os.Getenv("DISPLAY")
+	if display == "" {
+		display = ":0.0"
 	}
 
-	resp, err := http.Post(backendURL, "application/json", bytes.NewBuffer(logData))
+	cmd := exec.Command("ffmpeg", "-y", "-f", "x11grab", "-framerate", "15", "-t", strconv.Itoa(seconds), "-i", display, "-vcodec", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", tmpPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Sprintf("Screen recording failed (requires ffmpeg + X11 DISPLAY %s): %v\n%s", display, err, string(out))
+	}
+	if err := sendFileToServer(agentID, tmpPath); err != nil {
+		return fmt.Sprintf("Recorded %ds but upload failed: %v", seconds, err)
+	}
+	return fmt.Sprintf("Screen recording (%ds) uploaded to File Manager", seconds)
+}
+
+func listDirectoryJSON(dirPath string) string {
+	entries, err := os.ReadDir(dirPath)
 	if err != nil {
-		fmt.Printf("Failed to send log: %v\n", err)
+		return fmt.Sprintf(`{"error": %q}`, err.Error())
+	}
+	type fileEntry struct {
+		Name  string `json:"name"`
+		Path  string `json:"path"`
+		Size  int64  `json:"size"`
+		IsDir bool   `json:"is_dir"`
+		Mode  string `json:"mode"`
+	}
+	var items []fileEntry
+	for _, e := range entries {
+		info, _ := e.Info()
+		var sz int64
+		var mode string
+		if info != nil {
+			sz = info.Size()
+			mode = info.Mode().String()
+		}
+		items = append(items, fileEntry{
+			Name:  e.Name(),
+			Path:  filepath.Join(dirPath, e.Name()),
+			Size:  sz,
+			IsDir: e.IsDir(),
+			Mode:  mode,
+		})
+	}
+	b, _ := json.Marshal(map[string]interface{}{"dir": dirPath, "entries": items})
+	return string(b)
+}
+
+var (
+	logBufMu sync.Mutex
+	logBuf   []Log
+)
+
+const maxBufferedLogs = 500
+
+func postJSONWithKey(targetURL string, payload interface{}) bool {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewBuffer(data))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if AgentKey != "" {
+		req.Header.Set("X-Agent-Key", AgentKey)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
+}
+
+func sendJSONWithKey(targetURL string, payload interface{}) {
+	_ = postJSONWithKey(targetURL, payload)
+}
+
+func sendLog(logEntry Log) {
+	if postJSONWithKey(backendURL, logEntry) {
+		flushLogBuffer()
 		return
+	}
+	logBufMu.Lock()
+	if len(logBuf) >= maxBufferedLogs {
+		logBuf = logBuf[1:] // drop oldest to stay bounded
+	}
+	logBuf = append(logBuf, logEntry)
+	logBufMu.Unlock()
+}
+
+func flushLogBuffer() {
+	logBufMu.Lock()
+	if len(logBuf) == 0 {
+		logBufMu.Unlock()
+		return
+	}
+	pending := make([]Log, len(logBuf))
+	copy(pending, logBuf)
+	logBuf = nil
+	logBufMu.Unlock()
+
+	for i, entry := range pending {
+		if !postJSONWithKey(backendURL, entry) {
+			// Re-queue remaining unsent logs
+			logBufMu.Lock()
+			rem := pending[i:]
+			if len(rem)+len(logBuf) > maxBufferedLogs {
+				rem = rem[:maxBufferedLogs-len(logBuf)]
+			}
+			logBuf = append(rem, logBuf...)
+			logBufMu.Unlock()
+			return
+		}
+	}
+}
+
+func computeFileSHA256(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func collectTelemetry(agentID string) map[string]interface{} {
+	hostname, _ := os.Hostname()
+	osVersion := runtime.GOOS
+	arch := runtime.GOARCH
+	if info, err := host.Info(); err == nil {
+		osVersion = fmt.Sprintf("%s %s", info.Platform, info.PlatformVersion)
+	}
+
+	var cpuPct, memPct, diskPct float64
+	if pcts, err := cpu.Percent(200*time.Millisecond, false); err == nil && len(pcts) > 0 {
+		cpuPct = pcts[0]
+	}
+	if vm, err := mem.VirtualMemory(); err == nil {
+		memPct = vm.UsedPercent
+	}
+	if du, err := disk.Usage("/"); err == nil {
+		diskPct = du.UsedPercent
+	}
+
+	ipAddr, macAddr := "", ""
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil || len(addrs) == 0 {
+				continue
+			}
+			for _, a := range addrs {
+				if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
+					ipAddr = ipnet.IP.String()
+					macAddr = iface.HardwareAddr.String()
+					break
+				}
+			}
+			if ipAddr != "" {
+				break
+			}
+		}
+	}
+
+	return map[string]interface{}{
+		"agent_id":     agentID,
+		"hostname":     hostname,
+		"os_version":   osVersion,
+		"architecture": arch,
+		"ip_address":   ipAddr,
+		"mac_address":  macAddr,
+		"cpu_usage":    cpuPct,
+		"mem_usage":    memPct,
+		"disk_usage":   diskPct,
+		"isolated":     isHostIsolated,
+	}
+}
+
+func getProcessListJSON() string {
+	type procInfo struct {
+		PID     int32   `json:"pid"`
+		PPID    int32   `json:"ppid"`
+		Name    string  `json:"name"`
+		User    string  `json:"user"`
+		CPU     float64 `json:"cpu"`
+		Mem     float32 `json:"mem"`
+		Cmdline string  `json:"cmdline"`
+	}
+	var list []procInfo
+	procs, err := process.Processes()
+	if err != nil {
+		return "[]"
+	}
+	for _, p := range procs {
+		name, _ := p.Name()
+		ppid, _ := p.Ppid()
+		usr, _ := p.Username()
+		cpuP, _ := p.CPUPercent()
+		memP, _ := p.MemoryPercent()
+		cmd, _ := p.Cmdline()
+		list = append(list, procInfo{
+			PID: p.Pid, PPID: ppid, Name: name, User: usr,
+			CPU: cpuP, Mem: memP, Cmdline: cmd,
+		})
+	}
+	b, _ := json.Marshal(list)
+	return string(b)
+}
+
+func getSocketsJSON() string {
+	conns, err := gopsutilnet.Connections("inet")
+	if err != nil {
+		return "[]"
+	}
+	b, _ := json.Marshal(conns)
+	return string(b)
+}
+
+func isolateHostNetwork() string {
+	u, err := url.Parse(ServerURL)
+	if err != nil {
+		return fmt.Sprintf("Failed to parse ServerURL: %v", err)
+	}
+	c2Host := u.Hostname()
+	if ips, err := net.LookupIP(c2Host); err == nil && len(ips) > 0 {
+		c2Host = ips[0].String()
+	}
+
+	exec.Command("iptables", "-N", "SILO_ISOLATE").Run()
+	cmds := [][]string{
+		{"iptables", "-F", "SILO_ISOLATE"},
+		{"iptables", "-A", "SILO_ISOLATE", "-i", "lo", "-j", "ACCEPT"},
+		{"iptables", "-A", "SILO_ISOLATE", "-o", "lo", "-j", "ACCEPT"},
+		{"iptables", "-A", "SILO_ISOLATE", "-s", c2Host, "-j", "ACCEPT"},
+		{"iptables", "-A", "SILO_ISOLATE", "-d", c2Host, "-j", "ACCEPT"},
+		{"iptables", "-A", "SILO_ISOLATE", "-j", "DROP"},
+		{"iptables", "-I", "INPUT", "1", "-j", "SILO_ISOLATE"},
+		{"iptables", "-I", "OUTPUT", "1", "-j", "SILO_ISOLATE"},
+	}
+	for _, args := range cmds {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			return fmt.Sprintf("Host isolation failed (requires root + iptables): %v %s", err, string(out))
+		}
+	}
+	isHostIsolated = true
+	return fmt.Sprintf("Host network isolated via iptables (only C2 %s allowed)", c2Host)
+}
+
+func unisolateHostNetwork() string {
+	exec.Command("iptables", "-D", "INPUT", "-j", "SILO_ISOLATE").Run()
+	exec.Command("iptables", "-D", "OUTPUT", "-j", "SILO_ISOLATE").Run()
+	exec.Command("iptables", "-F", "SILO_ISOLATE").Run()
+	exec.Command("iptables", "-X", "SILO_ISOLATE").Run()
+	isHostIsolated = false
+	return "Host network isolation lifted"
+}
+
+func fetchFileFromServer(fileURL, destPath string) string {
+	resp, err := http.Get(fileURL)
+	if err != nil {
+		return fmt.Sprintf("Failed to download %s: %v", fileURL, err)
 	}
 	defer resp.Body.Close()
 
-	body, _ := ioutil.ReadAll(resp.Body)
-	if len(body) > 0 {
-		fmt.Printf("Server response: %s\n", string(body))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("Server returned %s", resp.Status)
 	}
+
+	out, err := os.Create(destPath)
+	if err != nil {
+		return fmt.Sprintf("Failed to create %s: %v", destPath, err)
+	}
+	defer out.Close()
+
+	if _, err := io.Copy(out, resp.Body); err != nil {
+		return fmt.Sprintf("Failed to write %s: %v", destPath, err)
+	}
+	os.Chmod(destPath, 0755)
+	return fmt.Sprintf("Deployed %s to %s", fileURL, destPath)
+}
+
+func recordQuarantineOnServer(agentID, origPath, qPath, sha, mode string) {
+	sendJSONWithKey(quarantineURL, map[string]string{
+		"agent_id":        agentID,
+		"original_path":   origPath,
+		"quarantine_path": qPath,
+		"sha256":          sha,
+		"original_mode":   mode,
+		"status":          "quarantined",
+	})
 }
 
 
 //Helper function
 func sendOutput(out Output) {
 	out.Status = "completed"
-	outData, err := json.Marshal(out)
-
-	if err != nil {
-		fmt.Printf("error_occured")
-	}
-
-	resp, err := http.Post(OutputURL, "application/json", bytes.NewBuffer(outData))
-
-	if err != nil {
-		fmt.Printf("failed to send output")
-
-		return
-	}
-
-	defer resp.Body.Close()
-
-	body, _ := ioutil.ReadAll(resp.Body)
-
-	if len(body) > 0 {
-		fmt.Printf("Server response: %s\n", string(body))
-	}
+	sendJSONWithKey(OutputURL, out)
 }
 
 // Function to send a single file to the server
@@ -1757,7 +2327,9 @@ func main() {
 	backendURL = *api + "/logs"
 	uploadURL = *api + "/upload"
 	OutputURL = *api + "/output"
-    commandURL = *api + "/command"
+	commandURL = *api + "/command"
+	quarantineURL = *api + "/quarantine"
+	eventsCmdURL = *api + "/events/commands"
     
 
 

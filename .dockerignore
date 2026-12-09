@@ -1,0 +1,10 @@
+.git
+.env
+frontend/node_modules
+frontend/dist
+Server/logs.db
+Server/Server
+Server/server.exe
+Server/Binaries
+logs.db
+edr-agent

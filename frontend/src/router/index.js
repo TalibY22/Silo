@@ -1,5 +1,6 @@
 import AppLayout from '@/layout/AppLayout.vue';
 import { createRouter, createWebHistory } from 'vue-router';
+import { getToken } from '@/service/api';
 
 const router = createRouter({
     history: createWebHistory(),
@@ -14,6 +15,11 @@ const router = createRouter({
                     component: () => import('@/views/Dashboard.vue')
                 },
                 {
+                    path: '/alerts',
+                    name: 'alerts',
+                    component: () => import('@/views/pages/Alerts.vue')
+                },
+                {
                     path: '/terminal',
                     name: 'terminal',
                     component: () => import('@/views/pages/terminal.vue')
@@ -22,6 +28,16 @@ const router = createRouter({
                     path: '/agents',
                     name: 'agents',
                     component: () => import('@/views/pages/agents.vue')
+                },
+                {
+                    path: '/agents/:id',
+                    name: 'agent-detail',
+                    component: () => import('@/views/pages/AgentDetail.vue')
+                },
+                {
+                    path: '/files',
+                    name: 'files',
+                    component: () => import('@/views/pages/FileManager.vue')
                 },
                 {
                     path: '/logs',
@@ -46,6 +62,17 @@ const router = createRouter({
             component: () => import('@/views/pages/NotFound.vue')
         }
     ]
+});
+
+router.beforeEach((to, from, next) => {
+    const token = getToken();
+    if (to.path !== '/auth/login' && !token) {
+        next('/auth/login');
+    } else if (to.path === '/auth/login' && token) {
+        next('/');
+    } else {
+        next();
+    }
 });
 
 export default router;

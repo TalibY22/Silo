@@ -1,5 +1,84 @@
-/* You can add global styles to this file, and also import other style files */
+/* Global Styles & Warm Rose-Cream Theme */
 @use 'primeicons/primeicons.css';
 @use '@/assets/tailwind.css';
 @use '@/assets/layout/layout.scss';
 @use '@/assets/demo/demo.scss';
+
+:root {
+    --silo-rose: #CB7087;
+    --silo-blush: #EDBECA;
+    --silo-pale: #FFD6DC;
+    --silo-cream: #FFF1E4;
+    --silo-ink: #2F2026;
+    --silo-muted: #6E565F;
+
+    --surface-ground: #FFF1E4;
+    --surface-card: #FFFFFF;
+    --surface-border: #EDBECA;
+    --surface-hover: #FFD6DC;
+    --primary-color: #CB7087;
+    --text-color: #2F2026;
+    --text-color-secondary: #6E565F;
+}
+
+body {
+    background-color: #FFF1E4;
+    color: #2F2026;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.layout-wrapper {
+    background-color: #FFF1E4;
+}
+
+.layout-sidebar {
+    background-color: #FFF1E4 !important;
+    border-right: 1px solid #EDBECA !important;
+}
+
+.layout-menu .layout-menuitem-root-text {
+    color: #6E565F !important;
+    font-size: 0.72rem;
+    letter-spacing: 0.08em;
+}
+
+.layout-menu ul a {
+    color: #2F2026 !important;
+    border-radius: 0.5rem;
+}
+
+.layout-menu ul a:hover {
+    background-color: #FFD6DC !important;
+}
+
+.layout-menu ul a.active-route {
+    background-color: #FFD6DC !important;
+    color: #CB7087 !important;
+    font-weight: 600;
+}
+
+.layout-menu ul a .layout-menuitem-icon {
+    color: #CB7087 !important;
+}
+
+.p-card,
+.p-datatable,
+.p-dialog {
+    --p-content-background: #FFFFFF;
+    --p-content-border-color: #EDBECA;
+}
+
+.p-datatable .p-datatable-thead > tr > th {
+    background-color: #FFF1E4 !important;
+    color: #6E565F !important;
+    border-color: #EDBECA !important;
+}
+
+.p-datatable .p-datatable-tbody > tr {
+    background-color: #FFFFFF !important;
+    color: #2F2026 !important;
+}
+
+.p-datatable .p-datatable-tbody > tr:hover {
+    background-color: #FFF1E4 !important;
+}
