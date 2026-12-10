@@ -1,6 +1,7 @@
 package detection
 
 import (
+	"strconv"
 	"strings"
 
 	"edr/Server/models"
@@ -62,8 +63,30 @@ func EvaluateLog(logEntry *models.Log) {
 			if sevLower == "high" || sevLower == "critical" {
 				go notifications.SendAlertWebhook(alert)
 			}
+			runMatchingPlaybooks(rule.RuleCode, logEntry.AgentId)
 		}
 		// One primary rule match per log is enough to avoid alert flooding
 		break
+	}
+}
+
+func runMatchingPlaybooks(ruleCode, agentIDStr string) {
+	var playbooks []models.Playbook
+	if err := models.DB.Where("rule_code = ? AND enabled = ?", ruleCode, true).Find(&playbooks).Error; err != nil {
+		return
+	}
+	agentIDInt, err := strconv.Atoi(agentIDStr)
+	if err != nil || agentIDInt <= 0 {
+		return
+	}
+	for _, pb := range playbooks {
+		cmd := models.Command{
+			AgentID: uint(agentIDInt),
+			Command: pb.ActionCommand,
+			Status:  "pending",
+		}
+		if err := models.DB.Create(&cmd).Error; err == nil {
+			realtime.GlobalHub.NotifyCommand(agentIDStr, cmd)
+		}
 	}
 }

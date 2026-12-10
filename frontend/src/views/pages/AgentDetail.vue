@@ -20,10 +20,33 @@ const cmdOutputs = ref([]);
 let outputTimer = null;
 let stopRealtime = null;
 
-// Processes & Sockets
+// Processes, Sockets & Services
 const processes = ref([]);
 const procSearch = ref('');
 const sockets = ref([]);
+const services = ref([]);
+const svcSearch = ref('');
+const software = ref([]);
+const swSearch = ref('');
+const pkgInput = ref('');
+const usersList = ref([]);
+const blockIpInput = ref('');
+const notifyMsg = ref('');
+const scanPathInput = ref('/tmp');
+
+// Live Screen Stream
+const liveScreenImg = ref('');
+const isStreaming = ref(false);
+const screenStatus = ref('');
+
+// Interactive PTY Shell
+const ptyOutput = ref('');
+const ptyInput = ref('');
+const ptyActive = ref(false);
+
+// LAN Discovery
+const lanDevices = ref([]);
+const knownAgentIPs = ref(new Set());
 
 // Files & Quarantine
 const files = ref([]);
@@ -57,6 +80,28 @@ async function loadOutputs() {
         const sockOut = cmdOutputs.value.find(o => o.given_command === 'sockets' || o.given_command === 'netstat');
         if (sockOut?.output) {
             try { sockets.value = JSON.parse(sockOut.output); } catch (e) {}
+        }
+        const svcOut = cmdOutputs.value.find(o => o.given_command === 'services');
+        if (svcOut?.output) {
+            try { services.value = JSON.parse(svcOut.output); } catch (e) {}
+        }
+        const swOut = cmdOutputs.value.find(o => o.given_command === 'software-inventory');
+        if (swOut?.output) {
+            try {
+                const parsed = JSON.parse(swOut.output);
+                software.value = Array.isArray(parsed) ? parsed : [parsed];
+            } catch (e) {}
+        }
+        const usrOut = cmdOutputs.value.find(o => o.given_command === 'users');
+        if (usrOut?.output) {
+            try {
+                const parsed = JSON.parse(usrOut.output);
+                usersList.value = Array.isArray(parsed) ? parsed : [parsed];
+            } catch (e) {}
+        }
+        const lanOut = cmdOutputs.value.find(o => o.given_command === 'scan-lan');
+        if (lanOut?.output) {
+            try { lanDevices.value = JSON.parse(lanOut.output) || []; } catch (e) {}
         }
     } catch (e) {}
 }
@@ -97,18 +142,73 @@ async function restoreItem(item) {
     toast.add({ severity: 'success', summary: 'Restored', detail: `Restore queued for ${item.original_path}`, life: 3000 });
 }
 
+async function wakeThisAgent() {
+    const res = await apiFetch(`/agents/${agentId}/wake`, { method: 'POST' });
+    const data = await res.json();
+    toast.add({ severity: res.ok ? 'success' : 'error', summary: 'Wake-on-LAN', detail: data.message || data.error, life: 3000 });
+}
+
+async function sendPtyLine() {
+    if (!ptyInput.value) return;
+    const raw = ptyInput.value + '\n';
+    ptyInput.value = '';
+    const b64 = btoa(raw);
+    await sendCommand(`pty-input ${b64}`);
+}
+
+async function sendPtyCtrlC() {
+    await sendCommand(`pty-input ${btoa('\x03')}`);
+}
+
+async function loadKnownAgents() {
+    try {
+        const res = await apiFetch('/agents');
+        const list = (await res.json()).data || [];
+        knownAgentIPs.value = new Set(list.map(a => a.ip_address).filter(Boolean));
+    } catch (e) {}
+}
+
+function triggerRemoteWipe() {
+    const confirmText = window.prompt('WARNING: This permanently deletes Documents, Downloads, and .ssh on the endpoint. Type WIPE to confirm:');
+    if (confirmText === 'WIPE') {
+        sendCommand('remote-wipe CONFIRM');
+    }
+}
+
 onMounted(() => {
     loadAgent();
     loadOutputs();
     loadTabSecondary();
+    loadKnownAgents();
     stopRealtime = subscribeRealtime((ev) => {
-        if (ev.type === 'output' && String(ev.data?.agent_id) === String(agentId)) {
+        if (ev.type === 'screen_frame' && String(ev.data?.agent_id) === String(agentId)) {
+            liveScreenImg.value = `data:image/png;base64,${ev.data.image}`;
+            screenStatus.value = 'Streaming live';
+        } else if (ev.type === 'pty_output' && String(ev.data?.agent_id) === String(agentId)) {
+            ptyOutput.value += ev.data.output || '';
+        } else if (ev.type === 'output' && String(ev.data?.agent_id) === String(agentId)) {
             const out = ev.data;
             cmdOutputs.value = [out, ...cmdOutputs.value.filter(o => o.id !== out.id)];
             if (out.given_command === 'ps' || out.given_command === 'processes') {
                 try { processes.value = JSON.parse(out.output); } catch (e) {}
             } else if (out.given_command === 'sockets' || out.given_command === 'netstat') {
                 try { sockets.value = JSON.parse(out.output); } catch (e) {}
+            } else if (out.given_command === 'services') {
+                try { services.value = JSON.parse(out.output); } catch (e) {}
+            } else if (out.given_command === 'software-inventory') {
+                try {
+                    const parsed = JSON.parse(out.output);
+                    software.value = Array.isArray(parsed) ? parsed : [parsed];
+                } catch (e) {}
+            } else if (out.given_command === 'users') {
+                try {
+                    const parsed = JSON.parse(out.output);
+                    usersList.value = Array.isArray(parsed) ? parsed : [parsed];
+                } catch (e) {}
+            } else if (out.given_command === 'scan-lan') {
+                try { lanDevices.value = JSON.parse(out.output) || []; } catch (e) {}
+            } else if (out.given_command === 'screen-stream-start') {
+                screenStatus.value = out.output || '';
             }
         } else if (ev.type === 'file' && String(ev.data?.Agent) === String(agentId)) {
             files.value = [ev.data, ...files.value];
@@ -144,25 +244,37 @@ onUnmounted(() => {
                 </div>
             </div>
             <div class="flex flex-wrap gap-2">
+                <Button v-if="agent.status !== 'online'" label="Wake" icon="pi pi-power-off" size="small" outlined @click="wakeThisAgent" />
                 <Button label="Screenshot" icon="pi pi-camera" size="small" outlined @click="sendCommand('screenshot')" />
                 <Button label="Record 10s" icon="pi pi-video" size="small" outlined @click="sendCommand('record-screen 10')" />
+                <Button label="Lock" icon="pi pi-lock" size="small" outlined @click="sendCommand('lock-screen')" />
+                <Button label="Update Agent" icon="pi pi-sync" size="small" outlined @click="sendCommand('update-agent')" />
+                <Button :label="agent.lost_mode ? 'Disable Lost Mode' : 'Lost Mode'" icon="pi pi-map-marker" size="small" outlined @click="sendCommand(agent.lost_mode ? 'lost-mode-off' : 'lost-mode-on')" />
+                <Button label="Reboot" icon="pi pi-refresh" size="small" outlined @click="sendCommand('reboot')" />
+                <Button label="Shutdown" icon="pi pi-power-off" size="small" outlined @click="sendCommand('shutdown')" />
+                <Button label="Wipe" icon="pi pi-trash" size="small" outlined @click="triggerRemoteWipe" />
                 <Button
                     :label="agent.isolated ? 'Unisolate Host' : 'Isolate Host'"
                     icon="pi pi-shield"
                     size="small"
-                    :severity="agent.isolated ? 'info' : 'danger'"
                     @click="sendCommand(agent.isolated ? 'unisolate-host' : 'isolate-host')"
                 />
             </div>
         </div>
 
         <!-- Tabs -->
-        <div class="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
-            <Button label="Telemetry & Shell" size="small" :severity="activeTab === 'overview' ? 'info' : 'secondary'" :outlined="activeTab !== 'overview'" @click="activeTab = 'overview'" />
-            <Button label="Processes" size="small" :severity="activeTab === 'processes' ? 'info' : 'secondary'" :outlined="activeTab !== 'processes'" @click="activeTab = 'processes'; sendCommand('ps')" />
-            <Button label="Network Sockets" size="small" :severity="activeTab === 'sockets' ? 'info' : 'secondary'" :outlined="activeTab !== 'sockets'" @click="activeTab = 'sockets'; sendCommand('sockets')" />
-            <Button label="Files & Quarantine" size="small" :severity="activeTab === 'files' ? 'info' : 'secondary'" :outlined="activeTab !== 'files'" @click="activeTab = 'files'; loadTabSecondary()" />
-            <Button :label="`Alerts (${alerts.length})`" size="small" :severity="activeTab === 'alerts' ? 'info' : 'secondary'" :outlined="activeTab !== 'alerts'" @click="activeTab = 'alerts'; loadTabSecondary()" />
+        <div class="flex flex-wrap gap-2 border-b pb-3" style="border-color: #EDBECA;">
+            <Button label="Telemetry & Shell" size="small" :outlined="activeTab !== 'overview'" @click="activeTab = 'overview'" />
+            <Button label="Interactive PTY" size="small" :outlined="activeTab !== 'pty'" @click="activeTab = 'pty'" />
+            <Button label="Live Screen" size="small" :outlined="activeTab !== 'screen'" @click="activeTab = 'screen'" />
+            <Button label="Processes" size="small" :outlined="activeTab !== 'processes'" @click="activeTab = 'processes'; sendCommand('ps')" />
+            <Button label="Services" size="small" :outlined="activeTab !== 'services'" @click="activeTab = 'services'; sendCommand('services')" />
+            <Button label="Software & Updates" size="small" :outlined="activeTab !== 'software'" @click="activeTab = 'software'; sendCommand('software-inventory')" />
+            <Button label="Users" size="small" :outlined="activeTab !== 'users'" @click="activeTab = 'users'; sendCommand('users')" />
+            <Button label="LAN Discovery" size="small" :outlined="activeTab !== 'lan'" @click="activeTab = 'lan'; sendCommand('scan-lan')" />
+            <Button label="Network Sockets" size="small" :outlined="activeTab !== 'sockets'" @click="activeTab = 'sockets'; sendCommand('sockets')" />
+            <Button label="Files & Quarantine" size="small" :outlined="activeTab !== 'files'" @click="activeTab = 'files'; loadTabSecondary()" />
+            <Button :label="`Alerts (${alerts.length})`" size="small" :outlined="activeTab !== 'alerts'" @click="activeTab = 'alerts'; loadTabSecondary()" />
         </div>
 
         <!-- Overview & Shell -->
@@ -182,6 +294,39 @@ onUnmounted(() => {
                 </div>
             </div>
 
+            <!-- Hardware & Compliance Posture -->
+            <div class="p-4 rounded-xl grid grid-cols-2 md:grid-cols-4 gap-4 text-xs" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+                <div><span style="color: #6E565F;">Group:</span> <strong style="color: #2F2026;">{{ agent.group_tag || 'default' }}</strong></div>
+                <div><span style="color: #6E565F;">CPU:</span> <strong style="color: #2F2026;">{{ agent.cpu_model || '—' }}</strong></div>
+                <div><span style="color: #6E565F;">RAM:</span> <strong style="color: #2F2026;">{{ agent.total_ram_mb ? `${agent.total_ram_mb} MB` : '—' }}</strong></div>
+                <div><span style="color: #6E565F;">Serial:</span> <strong class="font-mono" style="color: #2F2026;">{{ agent.serial_number || '—' }}</strong></div>
+                <div><span style="color: #6E565F;">Firewall:</span> <strong style="color: #2F2026;">{{ agent.firewall_enabled ? 'Enabled' : 'Disabled' }}</strong></div>
+                <div><span style="color: #6E565F;">Disk Encryption:</span> <strong style="color: #2F2026;">{{ agent.disk_encrypted ? 'Encrypted' : 'Not Detected' }}</strong></div>
+                <div><span style="color: #6E565F;">Pending Updates:</span> <strong style="color: #2F2026;">{{ agent.pending_updates || 0 }}</strong></div>
+                <div class="flex items-center gap-2">
+                    <span style="color: #6E565F;">Compliance:</span>
+                    <strong style="color: #CB7087;">{{ agent.compliance_status || 'unknown' }}</strong>
+                    <Button label="Check" size="small" text @click="sendCommand('check-compliance')" />
+                </div>
+            </div>
+
+            <!-- Quick Endpoint Controls -->
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div class="p-4 rounded-xl flex gap-2 items-center" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+                    <InputText v-model="blockIpInput" placeholder="IP to block/unblock (e.g. 1.2.3.4)" class="flex-1 text-sm" />
+                    <Button label="Block IP" size="small" @click="blockIpInput && sendCommand(`block-ip ${blockIpInput}`)" />
+                    <Button label="Unblock" size="small" outlined @click="blockIpInput && sendCommand(`unblock-ip ${blockIpInput}`)" />
+                </div>
+                <div class="p-4 rounded-xl flex gap-2 items-center" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+                    <InputText v-model="notifyMsg" placeholder="Send desktop alert message..." class="flex-1 text-sm" />
+                    <Button label="Notify" icon="pi pi-bell" size="small" @click="notifyMsg && sendCommand(`notify ${notifyMsg}`)" />
+                </div>
+                <div class="p-4 rounded-xl flex gap-2 items-center md:col-span-2" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+                    <InputText v-model="scanPathInput" placeholder="Directory to scan for malware (e.g. /tmp or C:\Users)" class="flex-1 text-sm font-mono" />
+                    <Button label="Malware Scan" icon="pi pi-search" size="small" @click="sendCommand(`scan ${scanPathInput}`)" />
+                </div>
+            </div>
+
             <div class="rounded-xl p-4 space-y-3" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
                 <div class="text-sm font-medium" style="color: #2F2026;">Remote Shell</div>
                 <div class="flex gap-2">
@@ -194,6 +339,57 @@ onUnmounted(() => {
                         <pre class="whitespace-pre-wrap mt-1" style="color: #2F2026;">{{ out.output }}</pre>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <!-- Interactive PTY Shell -->
+        <div v-else-if="activeTab === 'pty'" class="space-y-3">
+            <div class="flex gap-2">
+                <Button label="Start Interactive Shell" icon="pi pi-play" size="small" @click="ptyOutput = ''; ptyActive = true; sendCommand('pty-start')" />
+                <Button label="Ctrl+C" size="small" outlined @click="sendPtyCtrlC" />
+                <Button label="Stop Shell" icon="pi pi-stop" size="small" outlined @click="ptyActive = false; sendCommand('pty-stop')" />
+            </div>
+            <pre class="h-96 overflow-y-auto p-4 rounded-xl font-mono text-xs whitespace-pre-wrap" style="background-color: #2F2026; color: #FFF1E4; border: 1px solid #EDBECA;">{{ ptyOutput || 'Click "Start Interactive Shell" to begin a live session...' }}</pre>
+            <div class="flex gap-2">
+                <InputText v-model="ptyInput" placeholder="Type interactive command or input and press Enter..." class="flex-1 font-mono text-sm" @keyup.enter="sendPtyLine" />
+                <Button label="Send" size="small" @click="sendPtyLine" />
+            </div>
+        </div>
+
+        <!-- Live Screen Stream -->
+        <div v-else-if="activeTab === 'screen'" class="space-y-3">
+            <div class="flex gap-2 items-center">
+                <Button label="Start Live Screen (60s)" icon="pi pi-video" size="small" @click="screenStatus = 'Starting stream...'; isStreaming = true; sendCommand('screen-stream-start')" />
+                <Button label="Stop Stream" icon="pi pi-stop" size="small" outlined @click="isStreaming = false; screenStatus = 'Stopped'; sendCommand('screen-stream-stop')" />
+                <span v-if="screenStatus" class="text-xs font-mono" style="color: #6E565F;">{{ screenStatus }}</span>
+            </div>
+            <div class="p-4 rounded-xl flex justify-center items-center min-h-80" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+                <img v-if="liveScreenImg" :src="liveScreenImg" class="max-h-[70vh] rounded border" style="border-color: #EDBECA;" />
+                <span v-else class="text-sm" style="color: #6E565F;">Click "Start Live Screen" to stream endpoint display frames in real time.</span>
+            </div>
+        </div>
+
+        <!-- LAN Discovery -->
+        <div v-else-if="activeTab === 'lan'" class="space-y-3">
+            <div class="flex justify-between items-center">
+                <span class="text-sm" style="color: #6E565F;">Discovered devices on this endpoint's local network</span>
+                <Button label="Scan LAN" icon="pi pi-wifi" size="small" @click="sendCommand('scan-lan')" />
+            </div>
+            <div class="rounded-xl overflow-hidden" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+                <DataTable :value="lanDevices" size="small">
+                    <Column field="ip" header="IP Address" />
+                    <Column field="mac" header="MAC Address" />
+                    <Column header="Open Ports">
+                        <template #body="sp">{{ (sp.data.open_ports || []).join(', ') || '—' }}</template>
+                    </Column>
+                    <Column header="Silo Status" style="width: 10rem">
+                        <template #body="sp">
+                            <span class="px-2 py-0.5 rounded text-xs" :style="knownAgentIPs.has(sp.data.ip) ? 'background-color: #FFD6DC; color: #7D394B;' : 'background-color: #FFF1E4; color: #6E565F; border: 1px solid #EDBECA;'">
+                                {{ knownAgentIPs.has(sp.data.ip) ? 'Managed' : 'Unmanaged' }}
+                            </span>
+                        </template>
+                    </Column>
+                </DataTable>
             </div>
         </div>
 
@@ -213,6 +409,63 @@ onUnmounted(() => {
                     <template #body="sp">
                         <Button icon="pi pi-pause" text size="small" severity="warn" @click="sendCommand(`suspend ${sp.data.pid}`)" />
                         <Button icon="pi pi-times" text size="small" severity="danger" @click="sendCommand(`kill ${sp.data.pid}`)" />
+                    </template>
+                </Column>
+            </DataTable>
+        </div>
+
+        <!-- Services -->
+        <div v-else-if="activeTab === 'services'" class="space-y-3">
+            <div class="flex justify-between items-center">
+                <InputText v-model="svcSearch" placeholder="Filter services..." class="w-72" />
+                <Button label="Refresh" icon="pi pi-refresh" size="small" outlined @click="sendCommand('services')" />
+            </div>
+            <DataTable :value="services.filter(s => !svcSearch || (s.name + s.description).toLowerCase().includes(svcSearch.toLowerCase()))" :paginator="true" :rows="15" size="small">
+                <Column field="name" header="Service" style="min-width: 14rem" />
+                <Column field="status" header="Status" style="width: 8rem" />
+                <Column field="description" header="Description" />
+                <Column header="Control" style="width: 12rem">
+                    <template #body="sp">
+                        <Button icon="pi pi-play" text size="small" v-tooltip.top="'Start'" @click="sendCommand(`service-start ${sp.data.name}`)" />
+                        <Button icon="pi pi-refresh" text size="small" v-tooltip.top="'Restart'" @click="sendCommand(`service-restart ${sp.data.name}`)" />
+                        <Button icon="pi pi-stop" text size="small" v-tooltip.top="'Stop'" @click="sendCommand(`service-stop ${sp.data.name}`)" />
+                    </template>
+                </Column>
+            </DataTable>
+        </div>
+
+        <!-- Software & Updates -->
+        <div v-else-if="activeTab === 'software'" class="space-y-4">
+            <div class="p-4 rounded-xl flex flex-wrap gap-2 items-center" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+                <InputText v-model="pkgInput" placeholder="Package name or .deb URL (e.g. htop, Git.Git)" class="flex-1 text-sm" />
+                <Button label="Install Package" icon="pi pi-download" size="small" @click="pkgInput && sendCommand(`install-pkg ${pkgInput}`)" />
+                <Button label="Run OS Updates" icon="pi pi-sync" size="small" outlined @click="sendCommand('update-system')" />
+            </div>
+            <div class="flex justify-between items-center">
+                <InputText v-model="swSearch" placeholder="Search installed apps..." class="w-72" />
+                <Button label="Refresh Inventory" icon="pi pi-refresh" size="small" outlined @click="sendCommand('software-inventory')" />
+            </div>
+            <DataTable :value="software.filter(s => !swSearch || (s.name || '').toLowerCase().includes(swSearch.toLowerCase()))" :paginator="true" :rows="15" size="small">
+                <Column field="name" header="Package / Application" />
+                <Column field="version" header="Version" style="width: 14rem" />
+            </DataTable>
+        </div>
+
+        <!-- Local Users -->
+        <div v-else-if="activeTab === 'users'" class="space-y-3">
+            <div class="flex justify-end">
+                <Button label="Refresh Users" icon="pi pi-refresh" size="small" outlined @click="sendCommand('users')" />
+            </div>
+            <DataTable :value="usersList" size="small">
+                <Column field="username" header="Username" />
+                <Column field="uid" header="UID / SID" />
+                <Column field="shell" header="Shell" />
+                <Column header="Admin / Enabled" style="width: 10rem">
+                    <template #body="sp">{{ sp.data.is_admin ? 'Yes' : 'No' }}</template>
+                </Column>
+                <Column header="Action" style="width: 10rem">
+                    <template #body="sp">
+                        <Button label="Disable" size="small" outlined @click="sendCommand(`disable-user ${sp.data.username}`)" />
                     </template>
                 </Column>
             </DataTable>
@@ -245,7 +498,7 @@ onUnmounted(() => {
                     <Column field="sha256" header="SHA-256" />
                     <Column header="Download" style="width: 6rem">
                         <template #body="sp">
-                            <a :href="`${API_URL.replace(/\/+$/, '')}${sp.data.FileUrl}`" target="_blank" class="text-sky-400 hover:underline text-xs">Download</a>
+                            <a :href="`${API_URL.replace(/\/+$/, '')}${sp.data.FileUrl}`" target="_blank" class="text-[#CB7087] hover:underline text-xs">Download</a>
                         </template>
                     </Column>
                 </DataTable>
@@ -270,7 +523,7 @@ onUnmounted(() => {
             <div v-if="alerts.length === 0" class="text-slate-500 text-sm">No alerts recorded for this agent.</div>
             <div v-for="a in alerts" :key="a.id" class="p-4 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
                 <div class="flex items-center gap-2 text-xs">
-                    <span class="px-2 py-0.5 rounded bg-red-500/15 text-red-400 uppercase font-semibold">{{ a.severity }}</span>
+                    <span class="px-2 py-0.5 rounded bg-[#FFD6DC] text-[#CB7087] uppercase font-semibold">{{ a.severity }}</span>
                     <span class="text-slate-400 font-mono">{{ a.rule_id }} {{ a.mitre_id }}</span>
                     <span class="text-slate-500">{{ a.status }}</span>
                 </div>

@@ -1,7 +1,7 @@
 <template>
     <div class="layout-footer">
         <div class="footer-left">
-            <span class="footer-brand">SILO EDR</span>
+            <span class="footer-brand">SILO</span>
             <span class="footer-version">v1.0.0</span>
         </div>
         <div class="footer-center">

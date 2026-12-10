@@ -82,3 +82,61 @@ body {
 .p-datatable .p-datatable-tbody > tr:hover {
     background-color: #FFF1E4 !important;
 }
+
+/* Unify all icons, buttons, and inputs to the Silo rose-cream theme */
+.pi {
+    color: inherit;
+}
+
+.p-button {
+    border-radius: 0.5rem;
+}
+
+.p-button:not(.p-button-outlined):not(.p-button-text) {
+    background-color: #CB7087 !important;
+    border-color: #CB7087 !important;
+    color: #FFFFFF !important;
+}
+
+.p-button:not(.p-button-outlined):not(.p-button-text):hover {
+    background-color: #B55B72 !important;
+    border-color: #B55B72 !important;
+}
+
+.p-button.p-button-outlined {
+    border-color: #EDBECA !important;
+    color: #CB7087 !important;
+    background-color: #FFFFFF !important;
+}
+
+.p-button.p-button-outlined:hover {
+    background-color: #FFD6DC !important;
+}
+
+.p-button.p-button-text {
+    color: #CB7087 !important;
+}
+
+.p-button.p-button-text:hover {
+    background-color: #FFD6DC !important;
+}
+
+.p-inputtext,
+.p-textarea,
+.p-select {
+    background-color: #FFFFFF !important;
+    border-color: #EDBECA !important;
+    color: #2F2026 !important;
+}
+
+.p-inputtext:focus,
+.p-textarea:focus {
+    border-color: #CB7087 !important;
+    box-shadow: 0 0 0 2px rgba(203, 112, 135, 0.2) !important;
+}
+
+.p-paginator {
+    background-color: #FFF1E4 !important;
+    border-top: 1px solid #EDBECA !important;
+    color: #6E565F !important;
+}

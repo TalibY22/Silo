@@ -70,14 +70,14 @@ async function fetchDashboardData() {
 
 function getEventClass(event) {
     const classes = {
-        'suspicious_process': 'bg-red-500/20 text-red-400 border-red-500/30',
-        'suspicious_commandline': 'bg-red-500/20 text-red-400 border-red-500/30',
-        'persistence_change': 'bg-orange-500/20 text-orange-400 border-orange-500/30',
-        'suspicious_dns_query': 'bg-amber-500/20 text-amber-400 border-amber-500/30',
+        'suspicious_process': 'bg-[#FFD6DC] text-[#CB7087] border-[#EDBECA]',
+        'suspicious_commandline': 'bg-[#FFD6DC] text-[#CB7087] border-[#EDBECA]',
+        'persistence_change': 'bg-[#FFD6DC] text-[#CB7087] border-[#EDBECA]',
+        'suspicious_dns_query': 'bg-[#FFD6DC] text-[#CB7087] border-[#EDBECA]',
         'file_event': 'bg-cyan-500/20 text-[#CB7087] border-cyan-500/30',
-        'process_created': 'bg-purple-500/20 text-purple-400 border-purple-500/30',
-        'external_network_connection': 'bg-green-500/20 text-green-400 border-green-500/30',
-        'usb_storage_connected': 'bg-amber-500/20 text-amber-400 border-amber-500/30'
+        'process_created': 'bg-[#FFD6DC] text-[#CB7087] border-[#EDBECA]',
+        'external_network_connection': 'bg-[#FFD6DC] text-[#CB7087] border-[#EDBECA]',
+        'usb_storage_connected': 'bg-[#FFD6DC] text-[#CB7087] border-[#EDBECA]'
     };
     return classes[event] || 'bg-gray-500/20 text-gray-400 border-gray-500/30';
 }
@@ -131,7 +131,7 @@ onBeforeUnmount(() => {
             <div class="header-left">
                 <h1 class="dashboard-title">
                     <i class="pi pi-shield mr-3 text-[#CB7087]"></i>
-                    Security Operations Center
+                    Silo
                 </h1>
                 <p class="dashboard-subtitle">Real-time endpoint monitoring and threat detection</p>
             </div>

@@ -6,23 +6,25 @@ const model = ref([
     {
         label: 'MONITORING',
         items: [
-            { label: 'Dashboard', icon: 'pi pi-fw pi-th-large', to: '/' },
-            { label: 'Alerts & Rules', icon: 'pi pi-fw pi-shield', to: '/alerts' },
-            { label: 'Live Monitor', icon: 'pi pi-fw pi-eye', to: '/live', badge: 'LIVE' },
-            { label: 'Log History', icon: 'pi pi-fw pi-history', to: '/logs' }
+            { label: 'Dashboard', to: '/' },
+            { label: 'Alerts & Rules', to: '/alerts' },
+            { label: 'Live Monitor', to: '/live' },
+            { label: 'Log History', to: '/logs' }
         ]
     },
     {
         label: 'ENDPOINTS',
         items: [
-            { label: 'Agents', icon: 'pi pi-fw pi-server', to: '/agents' },
-            { label: 'File Manager', icon: 'pi pi-fw pi-folder-open', to: '/files' }
+            { label: 'Agents', to: '/agents' },
+            { label: 'File Manager', to: '/files' }
         ]
     },
     {
         label: 'OPERATIONS',
         items: [
-            { label: 'Terminal', icon: 'pi pi-fw pi-code', to: '/terminal' }
+            { label: 'Terminal', to: '/terminal' },
+            { label: 'Automation', to: '/automation' },
+            { label: 'Users & Audit', to: '/admin' }
         ]
     }
 ]);

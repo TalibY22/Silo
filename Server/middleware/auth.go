@@ -27,16 +27,21 @@ func getEnvOrDefault(key, fallback string) string {
 }
 
 type jwtClaims struct {
-	Sub string `json:"sub"`
-	Exp int64  `json:"exp"`
+	Sub  string `json:"sub"`
+	Role string `json:"role"`
+	Exp  int64  `json:"exp"`
 }
 
-// GenerateToken creates a signed HS256 JWT valid for 24 hours.
-func GenerateToken(username string) (string, error) {
+// GenerateToken creates a signed HS256 JWT valid for 24 hours with username and role.
+func GenerateToken(username, role string) (string, error) {
+	if role == "" {
+		role = "admin"
+	}
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	claims := jwtClaims{
-		Sub: username,
-		Exp: time.Now().Add(24 * time.Hour).Unix(),
+		Sub:  username,
+		Role: role,
+		Exp:  time.Now().Add(24 * time.Hour).Unix(),
 	}
 	claimsBytes, err := json.Marshal(claims)
 	if err != nil {
@@ -97,9 +102,44 @@ func RequireAuth() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: valid Bearer token required"})
 			return
 		}
+		role := claims.Role
+		if role == "" {
+			role = "admin"
+		}
 		c.Set("user", claims.Sub)
+		c.Set("role", role)
 		c.Next()
 	}
+}
+
+// RequireRole restricts a route to specific RBAC roles (e.g. "admin", "operator").
+func RequireRole(allowed ...string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		roleVal, _ := c.Get("role")
+		role, _ := roleVal.(string)
+		for _, a := range allowed {
+			if role == a {
+				c.Next()
+				return
+			}
+		}
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "Forbidden: insufficient role permissions"})
+	}
+}
+
+// RecordAudit writes an entry to the AuditLog table.
+func RecordAudit(c *gin.Context, action, target, details string) {
+	u, _ := c.Get("user")
+	r, _ := c.Get("role")
+	username, _ := u.(string)
+	role, _ := r.(string)
+	models.DB.Create(&models.AuditLog{
+		Username: username,
+		Role:     role,
+		Action:   action,
+		Target:   target,
+		Details:  details,
+	})
 }
 
 // ValidateAgentKey checks X-Agent-Key if the agent has a key configured in the DB.

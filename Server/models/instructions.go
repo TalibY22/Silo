@@ -20,6 +20,7 @@ type CreateCommand struct {
 
 type CreateAgentCommand struct {
 	AgentID   uint   `json:"agent_id"` // 0 = broadcast to all agents
+	Group     string `json:"group"`    // optional group_tag target
 	Command   string `json:"command" binding:"required"`
 	Arguments string `json:"arguments"`
 }

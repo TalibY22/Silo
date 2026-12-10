@@ -16,14 +16,25 @@ import (
 func setupRouter() *gin.Engine {
 	r := gin.Default()
 
+	normalizeOrigin := func(o string) string {
+		o = strings.TrimSpace(strings.TrimRight(o, "/"))
+		if o == "" {
+			return ""
+		}
+		if o != "*" && !strings.HasPrefix(o, "http://") && !strings.HasPrefix(o, "https://") {
+			return "http://" + o
+		}
+		return o
+	}
+
 	allowedOrigins := []string{"http://localhost:5173", "http://127.0.0.1:5173", "http://localhost"}
-	if pub := strings.TrimRight(os.Getenv("SILO_PUBLIC_URL"), "/"); pub != "" {
+	if pub := normalizeOrigin(os.Getenv("SILO_PUBLIC_URL")); pub != "" {
 		allowedOrigins = append(allowedOrigins, pub)
 	}
 	if extra := os.Getenv("SILO_CORS_ORIGINS"); extra != "" {
 		for _, o := range strings.Split(extra, ",") {
-			if trimmed := strings.TrimSpace(o); trimmed != "" {
-				allowedOrigins = append(allowedOrigins, trimmed)
+			if norm := normalizeOrigin(o); norm != "" {
+				allowedOrigins = append(allowedOrigins, norm)
 			}
 		}
 	}
@@ -68,12 +79,16 @@ func setupRouter() *gin.Engine {
 		agentRoutes.GET("/events/commands", controllers.StreamCommands)
 		agentRoutes.POST("/upload", controllers.StoreFiles)
 		agentRoutes.POST("/quarantine", controllers.RecordQuarantine)
+		agentRoutes.POST("/agents/:id/screen-frame", controllers.ReceiveScreenFrame)
+		agentRoutes.POST("/agents/:id/pty-output", controllers.ReceivePTYOutput)
+		agentRoutes.GET("/malware-hashes", controllers.ShowMalwareHashes)
+		agentRoutes.GET("/usb-allowlist", controllers.ShowAllowedUSBs)
 	}
 
 	// Static files for uploads & deployed payloads
 	r.Static("/uploads", "./Server/Uploads")
 
-	// Dashboard-facing endpoints (protected by JWT Bearer auth)
+	// Dashboard-facing endpoints (protected by JWT Bearer auth + RBAC)
 	dash := r.Group("/")
 	dash.Use(middleware.RequireAuth())
 	{
@@ -82,34 +97,59 @@ func setupRouter() *gin.Engine {
 
 		dash.GET("/logs", controllers.Showlogs)
 		dash.GET("/logs/latest", controllers.GetLatestLogs)
-		dash.DELETE("/logs/:id", controllers.DeleteLog)
-		dash.DELETE("/logs/clear", controllers.ClearLogs)
 		dash.GET("/bash-history", controllers.GetBashHistory)
 		dash.GET("/events/logs", controllers.StreamLogs)
 
-		dash.POST("/command", controllers.StoreCommands)
 		dash.GET("/output", controllers.ShowOutput)
-		dash.POST("/deploy", controllers.DeployFile)
-
 		dash.GET("/agents", controllers.ShowAgents)
 		dash.GET("/agents/:id", controllers.GetAgent)
-		dash.POST("/agents", controllers.StoreAgents)
-		dash.PUT("/agents/:id", controllers.UpdateAgent)
-		dash.DELETE("/agents/:id", controllers.DeleteAgent)
-
 		dash.GET("/files", controllers.ShowFiles)
-		dash.DELETE("/files/:id", controllers.DeleteFile)
 		dash.GET("/files/:id/analyze", controllers.AnalyzeFile)
-
 		dash.GET("/alerts", controllers.ShowAlerts)
-		dash.PATCH("/alerts/:id", controllers.UpdateAlertStatus)
 		dash.GET("/rules", controllers.ShowRules)
-		dash.POST("/rules", controllers.CreateRule)
-		dash.PATCH("/rules/:id/toggle", controllers.ToggleRule)
-		dash.DELETE("/rules/:id", controllers.DeleteRule)
-
 		dash.GET("/quarantine", controllers.ShowQuarantine)
-		dash.POST("/quarantine/:id/restore", controllers.RestoreQuarantine)
+		dash.GET("/jobs", controllers.ShowJobs)
+		dash.GET("/playbooks", controllers.ShowPlaybooks)
+
+		// Operator & Admin actions (blocked for readonly users)
+		ops := dash.Group("/")
+		ops.Use(middleware.RequireRole("admin", "operator"))
+		{
+			ops.DELETE("/logs/:id", controllers.DeleteLog)
+			ops.DELETE("/logs/clear", controllers.ClearLogs)
+			ops.POST("/command", controllers.StoreCommands)
+			ops.POST("/deploy", controllers.DeployFile)
+			ops.POST("/agents", controllers.StoreAgents)
+			ops.PUT("/agents/:id", controllers.UpdateAgent)
+			ops.DELETE("/agents/:id", controllers.DeleteAgent)
+			ops.POST("/agents/:id/wake", controllers.WakeAgent)
+			ops.DELETE("/files/:id", controllers.DeleteFile)
+			ops.PATCH("/alerts/:id", controllers.UpdateAlertStatus)
+			ops.POST("/rules", controllers.CreateRule)
+			ops.PATCH("/rules/:id/toggle", controllers.ToggleRule)
+			ops.DELETE("/rules/:id", controllers.DeleteRule)
+			ops.POST("/quarantine/:id/restore", controllers.RestoreQuarantine)
+			ops.POST("/jobs", controllers.CreateJob)
+			ops.PATCH("/jobs/:id/toggle", controllers.ToggleJob)
+			ops.DELETE("/jobs/:id", controllers.DeleteJob)
+			ops.POST("/playbooks", controllers.CreatePlaybook)
+			ops.PATCH("/playbooks/:id/toggle", controllers.TogglePlaybook)
+			ops.DELETE("/playbooks/:id", controllers.DeletePlaybook)
+			ops.POST("/malware-hashes", controllers.CreateMalwareHash)
+			ops.DELETE("/malware-hashes/:id", controllers.DeleteMalwareHash)
+			ops.POST("/usb-allowlist", controllers.CreateAllowedUSB)
+			ops.DELETE("/usb-allowlist/:id", controllers.DeleteAllowedUSB)
+		}
+
+		// Admin-only routes (User Management & Audit Log)
+		admin := dash.Group("/")
+		admin.Use(middleware.RequireRole("admin"))
+		{
+			admin.GET("/users", controllers.ShowUsers)
+			admin.POST("/users", controllers.CreateUser)
+			admin.DELETE("/users/:id", controllers.DeleteUser)
+			admin.GET("/audit-logs", controllers.ShowAuditLogs)
+		}
 	}
 
 	return r
@@ -117,6 +157,7 @@ func setupRouter() *gin.Engine {
 
 func main() {
 	models.OpendDB()
+	go controllers.StartScheduler()
 	r := setupRouter()
 	port := os.Getenv("SILO_PORT")
 	if port == "" {

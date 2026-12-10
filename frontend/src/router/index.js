@@ -25,6 +25,16 @@ const router = createRouter({
                     component: () => import('@/views/pages/terminal.vue')
                 },
                 {
+                    path: '/automation',
+                    name: 'automation',
+                    component: () => import('@/views/pages/Automation.vue')
+                },
+                {
+                    path: '/admin',
+                    name: 'admin',
+                    component: () => import('@/views/pages/Admin.vue')
+                },
+                {
                     path: '/agents',
                     name: 'agents',
                     component: () => import('@/views/pages/agents.vue')

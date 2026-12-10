@@ -39,12 +39,11 @@ onBeforeUnmount(() => {
 <template>
     <div class="layout-topbar" style="background-color: #FFF1E4; border-bottom: 1px solid #EDBECA;">
         <div class="layout-topbar-logo-container">
-            <button class="layout-menu-button layout-topbar-action" style="color: #2F2026;" @click="toggleMenu">
+            <button class="layout-menu-button layout-topbar-action" style="color: #CB7087;" @click="toggleMenu">
                 <i class="pi pi-bars"></i>
             </button>
-            <router-link to="/" class="layout-topbar-logo gap-2.5">
-                <i class="pi pi-shield text-xl" style="color: #CB7087;"></i>
-                <span class="text-lg font-semibold tracking-tight" style="color: #2F2026;">Silo EDR</span>
+            <router-link to="/" class="layout-topbar-logo">
+                <span class="text-xl font-semibold tracking-tight" style="color: #2F2026;">Silo</span>
             </router-link>
         </div>
 

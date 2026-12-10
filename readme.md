@@ -1,138 +1,111 @@
-# Silo EDR
+# Silo
 
-## Overview
+I built Silo so I wouldn't have to SSH into my home servers and Windows PCs one by one just to check what's running, pull a file, or reboot something. It's a lightweight EDR and device manager written in Go and Vue.
 
-**Silo EDR** is a lightweight Endpoint Detection & Response platform built with **Go** and **Vue 3**, supporting **Linux** and **Windows** endpoints. It combines real-time host telemetry, rule-based threat detection mapped to MITRE ATT&CK, and active incident response (host network isolation, process termination/suspension, reversible file quarantine, file deployment, and remote shell).
+Only run this on machines you own or have permission to manage.
 
-> **Disclaimer:** Intended for educational purposes, controlled lab environments, and authorized security testing. Do not deploy on systems without explicit authorization.
+## How it actually works
 
----
+None of your computers need open ports. Every machine runs a small background service that dials out to the Silo server, which means it works behind home routers and NAT without port forwarding.
 
-## Features
+```mermaid
+flowchart LR
+    You[Browser] --> Nginx[Nginx :80]
+    Nginx --> Server[Go Server :8080]
+    Linux[Linux Agent] -->|Heartbeats, logs, files| Server
+    Win[Windows Agent] -->|Heartbeats, logs, files| Server
+    Server -->|Commands over SSE| Linux
+    Server -->|Commands over SSE| Win
+```
 
-* **Detection & Alerting:** Server-side detection engine with customizable rules and MITRE ATT&CK tags (`open`, `investigating`, `resolved`, `false_positive` triage workflow).
-* **Endpoint Telemetry:** Live CPU, RAM, disk, IP/MAC, OS version, and real-time event streaming over Server-Sent Events (SSE).
-* **Host Monitoring (Linux & Windows):**
-  * File Integrity Monitoring (FIM) with SHA-256 hashing on critical paths (`/etc/ssh`, `/etc/sudoers.d`, `/usr/local/bin`, `~/.ssh`, `Downloads`, `Desktop`)
-  * Process creation & suspicious command-line detection
-  * Persistence monitoring (`systemd`, `cron`, `ld.so.preload`, `authorized_keys`)
-  * External network connections, suspicious DNS/DGA queries, USB storage, and user logins
-* **Active Response & Containment:**
-  * **Host Network Isolation** (`isolate-host` / `unisolate-host` via `iptables`, keeping C2 reachable)
-  * **Live Process Control** (`ps`, `kill`, `suspend`, `resume`)
-  * **Reversible Quarantine** (`isolate <file>` with SHA-256 manifest + 1-click restore)
-  * **File Deployment & Retrieval** (`deploy` to endpoints, `download`, screenshots, webcam, Chrome history)
-  * **Remote Terminal** with per-agent targeting and broadcast (`All Agents`) support
-* **One-Line Agent Enrollment:** Auto-compiles per-agent binaries with embedded server URL and API key, generating `curl | sudo bash` (Linux/macOS) and `irm | iex` (Windows PowerShell) installers.
+When you add a computer in the UI, the server compiles a binary with your server URL, agent ID, and API key baked into it. You run a single `curl` or PowerShell command on that machine, and it installs itself as a service.
 
----
+Once connected, the agent keeps an open SSE stream to the server. Clicking a button in the UI (like taking a screenshot, killing a process, browsing files, or opening an interactive shell) pushes the command down immediately and streams the result back to your browser.
 
-## Setup Guide
+On the security side, agents watch for new processes, file changes (with SHA-256 hashes), persistence edits (`systemd`, `cron`, `authorized_keys`), DNS lookups, and USB drives. Anything matching a detection rule creates an alert, can ping a Slack/Discord webhook, and can trigger an automatic response like isolating the host.
 
-### Environment Variables
+## Running it with Docker
 
-Copy `.env.example` to `.env` and configure your values before running:
+Docker is the easiest way to run Silo locally or on a VPS.
+
+1. Copy the example env file and edit it:
 
 ```bash
 cp .env.example .env
 ```
 
-| Variable | Description | Default |
-| :--- | :--- | :--- |
-| `SILO_PUBLIC_URL` | Public IP or domain reachable by endpoints (e.g., `http://203.0.113.10:8080`) | `http://localhost:8080` |
-| `SILO_ADMIN_USER` | Dashboard login username | `admin` |
-| `SILO_ADMIN_PASS` | Dashboard login password | `admin123` (local) / set in `.env` |
-| `SILO_JWT_SECRET` | Secret key used to sign dashboard JWT tokens | dev secret (change in prod) |
-| `SILO_CORS_ORIGINS` | Comma-separated extra allowed CORS origins | `http://localhost,http://localhost:5173` |
-| `SILO_DB_PATH` | Path to SQLite database file | `logs.db` (`/app/data/logs.db` in Docker) |
-| `SILO_PORT` | Server listen port | `:8080` |
+Set `SILO_PUBLIC_URL` to the IP or domain your other computers can reach (or leave `http://localhost:8080` if you're only testing on one machine), and change the default password and JWT secret:
 
----
-
-### Option 1: Running Locally with Docker
-
-1. **Copy `.env.example` to `.env`:**
-   ```bash
-   cp .env.example .env
-   ```
-   The default values in `.env.example` (`SILO_PUBLIC_URL=http://localhost:8080`, `SILO_ADMIN_USER=admin`, `SILO_ADMIN_PASS=silo-change-this-password`) work out of the box locally.
-
-2. **Build and start the stack:**
-   ```bash
-   docker compose up -d --build
-   ```
-
-3. **Open the dashboard:**
-   Visit `http://localhost/` and sign in with `SILO_ADMIN_USER` and `SILO_ADMIN_PASS` from `.env`.
-
----
-
-### Option 2: Running on a Server with Docker
-
-#### Prerequisites
-* Docker & Docker Compose (`docker compose` v2+)
-* Open ports `80` (Web UI) and `8080` (Agent C2 & installer API) in your firewall/security group
-
-#### Steps
-1. **Clone the repository and configure `.env`:**
-   ```bash
-   git clone <your-repo-url> Silo
-   cd Silo
-   cp .env.example .env
-   ```
-   Edit `.env` and set `SILO_PUBLIC_URL` to your server's public IP or domain (for example `http://203.0.113.10:8080`), add your domain/IP to `SILO_CORS_ORIGINS`, and change `SILO_ADMIN_PASS` and `SILO_JWT_SECRET`.
-
-2. **Build and start the stack:**
-   ```bash
-   docker compose up -d --build
-   ```
-   This starts:
-   * `silo-server` on port `8080` (includes `gcc` and `libpcap-dev` for on-demand Linux/Windows agent compilation, with persistent volumes `silo_data`, `silo_binaries`, `silo_uploads`).
-   * `silo-frontend` (Nginx) on port `80`, proxying `/api/` to the backend.
-
-3. **Access the dashboard:**
-   Open `http://<YOUR_SERVER_IP>/` in your browser and sign in with `SILO_ADMIN_USER` and `SILO_ADMIN_PASS`.
-
----
-
-### Useful Docker Commands
-
-```bash
-docker compose logs -f server   # View backend logs
-docker compose logs -f frontend # View frontend/nginx logs
-docker compose restart          # Restart services after .env changes
-docker compose down             # Stop containers (volumes persist)
+```env
+SILO_PUBLIC_URL=http://192.168.100.13:8080
+SILO_CORS_ORIGINS=http://localhost,http://192.168.100.13
+SILO_ADMIN_USER=admin
+SILO_ADMIN_PASS=change-this-password
+SILO_JWT_SECRET=change-this-random-secret
 ```
 
----
+2. Build and start everything:
 
-## Enrolling an Endpoint (One-Line Setup)
+```bash
+docker compose up -d --build
+```
 
-1. In the Silo dashboard, go to **Agents** and click **Add Agent**.
-2. Enter a **Name**, select the **Operating System** (`Linux`, `Windows`, or `macOS`), and verify **Server URL** matches the address reachable by the target machine (auto-filled from `SILO_PUBLIC_URL`).
-3. Click **Save** — Silo compiles a dedicated binary for that agent and displays a one-line install command:
+3. Open `http://localhost/` (or `http://<your-ip>/`) and log in with the username and password from `.env`.
 
-   * **Linux / macOS (Bash):**
-     ```bash
-     curl -sSL http://<YOUR_SERVER_IP>:8080/agents/<id>/install | sudo bash
-     ```
-   * **Windows (PowerShell):**
-     ```powershell
-     irm http://<YOUR_SERVER_IP>:8080/agents/<id>/install.ps1 | iex
-     ```
+## Adding a computer
 
-The script downloads the pre-configured agent binary, registers it as a system service (`silo-edr` on Linux via `systemd`, `SiloEDR` on Windows), and starts reporting telemetry immediately.
+Go to **Agents -> Add Agent**, pick a name, group tag (optional), and OS (`Linux` or `Windows`). After saving, copy the command it gives you and run it on that computer:
 
----
+Linux:
+```bash
+curl -sSL http://<your-ip>:8080/agents/<id>/install | sudo bash
+```
 
-## Tech Stack
+Windows (PowerShell):
+```powershell
+irm http://<your-ip>:8080/agents/<id>/install.ps1 | iex
+```
 
-* **Backend & Agents:** Go, Gin, GORM, SQLite, gopsutil, fsnotify, gopacket
-* **Frontend:** Vue 3, PrimeVue, Tailwind CSS
-* **Deployment:** Docker, Docker Compose, Nginx
+On Linux, the script installs `libpcap`, `iptables`, `scrot`, and `ffmpeg` if needed, downloads the binary, and sets up a `silo-edr` systemd service. On Windows, the binary has no external dependencies and registers itself as the `SiloEDR` service.
 
----
+## What's in the UI
+
+- **Dashboard** - Online/offline counts, open alerts, and a 24-hour event chart.
+- **Agents** - Fleet list with CPU/RAM, group tags, Wake-on-LAN for offline machines, and group commands. Clicking any machine opens its detail view with:
+  - Remote shell + a live interactive PTY tab (`bash` / `cmd.exe`)
+  - Live screen view (streams frames from Linux X11 or Windows desktops)
+  - Processes (`kill` / `suspend`), Services (`start` / `stop` / `restart`), and open sockets
+  - Installed software list, package installer, and OS updates
+  - Local user list (with disable account) and LAN scanner to spot unmanaged devices on your Wi-Fi
+  - Quick containment: isolate host (firewall lockdown keeping only Silo reachable), lost mode, agent self-update, and guarded remote wipe
+- **File Manager** - Browse directories on any online machine, pull files, take screenshots or screen recordings, and run a quick static check (SHA-256, MD5, entropy, suspicious strings, VirusTotal link).
+- **Alerts & Rules** - Triage alerts and add custom detection rules.
+- **Automation** - Scheduled jobs, auto-response playbooks, SHA-256 malware blocklist, and USB allowlist.
+- **Users & Audit** - Manage `admin`, `operator`, and `readonly` accounts and see who ran what.
+
+## Screenshots
+
+### Dashboard
+![Dashboard](docs/screenshots/dashboard.png)
+
+### Agents
+![Agents](docs/screenshots/agents.png)
+
+### File Manager
+![File Manager](docs/screenshots/files.png)
+
+### Alerts & Rules
+![Alerts & Rules](docs/screenshots/alerts.png)
+
+### Automation & Policies
+![Automation & Policies](docs/screenshots/automation.png)
+
+### Terminal
+![Terminal](docs/screenshots/terminal.png)
+
+### Users & Audit
+![Users & Audit](docs/screenshots/admin.png)
 
 ## License
 
-MIT License
+MIT

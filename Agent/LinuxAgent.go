@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -129,6 +130,7 @@ var (
 	AgentID        = "5"
 	AgentKey       = ""
 	isHostIsolated = false
+	isLostMode     = false
 	backendURL     string
 	OutputURL      string
 	uploadURL      string
@@ -202,6 +204,9 @@ func (p *Program) run() {
 
 	// Start all monitoring functions
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+		if runtime.GOOS == "linux" {
+			go ensureLinuxDeps()
+		}
 		fimPaths := []string{
 			get_paths(1),
 			get_paths(2),
@@ -764,14 +769,28 @@ func (p *Program) monitorUSBDevices(agentID string) {
 			if !lastDevices[mainDevice] {
 				eventKey := fmt.Sprintf("usb_%s", mainDevice)
 				if cache.shouldLog(eventKey) {
-					log := Log{
-						AgentID:   agentID,
-						Timestamp: time.Now().Format(time.RFC3339),
-						Event:     "usb_storage_connected",
-						Details:   fmt.Sprintf("USB storage device connected: %s", mainDevice),
-						Severity:  "medium",
+					if isUSBAllowed(agentID, mainDevice) {
+						sendLog(Log{
+							AgentID:   agentID,
+							Timestamp: time.Now().Format(time.RFC3339),
+							Event:     "usb_storage_connected",
+							Details:   fmt.Sprintf("Allowlisted USB storage device connected: %s", mainDevice),
+							Severity:  "low",
+						})
+					} else {
+						// Attempt to unmount non-allowlisted USB drive
+						if runtime.GOOS == "linux" {
+							devName := filepath.Base(filepath.Dir(mainDevice))
+							exec.Command("bash", "-c", fmt.Sprintf("umount /dev/%s* 2>/dev/null || true", devName)).Run()
+						}
+						sendLog(Log{
+							AgentID:   agentID,
+							Timestamp: time.Now().Format(time.RFC3339),
+							Event:     "usb_storage_connected",
+							Details:   fmt.Sprintf("Blocked non-allowlisted USB storage device: %s", mainDevice),
+							Severity:  "high",
+						})
 					}
-					sendLog(log)
 				}
 			}
 		}
@@ -1065,6 +1084,234 @@ func (p *Program) executeAgentCommand(agentid string, command Command) {
 
 	if command.Command == "unisolate-host" {
 		msg := unisolateHostNetwork()
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if command.Command == "reboot" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Rebooting endpoint..."})
+		exec.Command("systemctl", "reboot").Run()
+		exec.Command("shutdown", "-r", "now").Run()
+		return
+	}
+
+	if command.Command == "shutdown" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Shutting down endpoint..."})
+		exec.Command("systemctl", "poweroff").Run()
+		exec.Command("shutdown", "-h", "now").Run()
+		return
+	}
+
+	if command.Command == "lock-screen" {
+		out, err := exec.Command("loginctl", "lock-sessions").CombinedOutput()
+		msg := "Screen locked"
+		if err != nil {
+			msg = fmt.Sprintf("Lock failed: %v %s", err, string(out))
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "notify ") {
+		text := strings.TrimSpace(strings.TrimPrefix(command.Command, "notify "))
+		out, err := exec.Command("notify-send", "Silo Admin", text).CombinedOutput()
+		msg := "Notification sent"
+		if err != nil {
+			msg = fmt.Sprintf("Notification failed: %v %s", err, string(out))
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "block-ip ") {
+		ip := strings.TrimSpace(strings.TrimPrefix(command.Command, "block-ip "))
+		exec.Command("iptables", "-I", "INPUT", "1", "-s", ip, "-j", "DROP").Run()
+		out, err := exec.Command("iptables", "-I", "OUTPUT", "1", "-d", ip, "-j", "DROP").CombinedOutput()
+		msg := fmt.Sprintf("Blocked IP %s (INPUT/OUTPUT)", ip)
+		if err != nil {
+			msg = fmt.Sprintf("Failed to block %s: %v %s", ip, err, string(out))
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "unblock-ip ") {
+		ip := strings.TrimSpace(strings.TrimPrefix(command.Command, "unblock-ip "))
+		exec.Command("iptables", "-D", "INPUT", "-s", ip, "-j", "DROP").Run()
+		exec.Command("iptables", "-D", "OUTPUT", "-d", ip, "-j", "DROP").Run()
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: fmt.Sprintf("Unblocked IP %s", ip)})
+		return
+	}
+
+	if command.Command == "services" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: getLinuxServicesJSON()})
+		return
+	}
+
+	if command.Command == "software-inventory" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: getLinuxSoftwareJSON()})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "install-pkg ") {
+		pkg := strings.TrimSpace(strings.TrimPrefix(command.Command, "install-pkg "))
+		var out []byte
+		var err error
+		if strings.HasPrefix(pkg, "http://") || strings.HasPrefix(pkg, "https://") {
+			tmp := "/tmp/silo-pkg.deb"
+			fetchFileFromServer(pkg, tmp)
+			out, err = exec.Command("bash", "-c", "DEBIAN_FRONTEND=noninteractive dpkg -i "+tmp+" || apt-get install -f -y").CombinedOutput()
+			_ = os.Remove(tmp)
+		} else {
+			out, err = exec.Command("bash", "-c", "DEBIAN_FRONTEND=noninteractive apt-get install -y "+pkg).CombinedOutput()
+		}
+		msg := fmt.Sprintf("Installed %s:\n%s", pkg, string(out))
+		if err != nil {
+			msg = fmt.Sprintf("Install failed: %v\n%s", err, string(out))
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if command.Command == "update-system" {
+		out, err := exec.Command("bash", "-c", "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y").CombinedOutput()
+		msg := "System updated:\n" + string(out)
+		if err != nil {
+			msg = fmt.Sprintf("Update failed: %v\n%s", err, string(out))
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if command.Command == "update-agent" {
+		msg := selfUpdateLinuxAgent(agentid)
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if command.Command == "lost-mode-on" {
+		isLostMode = true
+		exec.Command("loginctl", "lock-sessions").Run()
+		if p, err := takeScreenshot(agentid); err == nil {
+			_ = sendScreenshot(agentid, p)
+			_ = os.Remove(p)
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Lost Mode ENABLED: screen locked and screenshot captured"})
+		return
+	}
+
+	if command.Command == "lost-mode-off" {
+		isLostMode = false
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Lost Mode DISABLED"})
+		return
+	}
+
+	if command.Command == "remote-wipe CONFIRM" {
+		home, _ := os.UserHomeDir()
+		wiped := []string{}
+		for _, sub := range []string{"Documents", "Downloads", ".ssh"} {
+			target := filepath.Join(home, sub)
+			if err := os.RemoveAll(target); err == nil {
+				wiped = append(wiped, target)
+			}
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Remote wipe executed on: " + strings.Join(wiped, ", ")})
+		return
+	}
+
+	if command.Command == "users" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: getLinuxUsersJSON()})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "disable-user ") {
+		usr := strings.TrimSpace(strings.TrimPrefix(command.Command, "disable-user "))
+		out, err := exec.Command("usermod", "-L", usr).CombinedOutput()
+		msg := fmt.Sprintf("Locked user account: %s", usr)
+		if err != nil {
+			msg = fmt.Sprintf("Failed to lock %s: %v %s", usr, err, string(out))
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if command.Command == "check-compliance" {
+		payload := collectTelemetry(agentid)
+		sendJSONWithKey(ServerURL+"/health?agent_id="+agentid, payload)
+		b, _ := json.Marshal(payload)
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: string(b)})
+		return
+	}
+
+	if command.Command == "scan-lan" {
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: scanLANDevicesJSON()})
+		return
+	}
+
+	if command.Command == "scan" || strings.HasPrefix(command.Command, "scan ") {
+		dir := "/tmp"
+		if strings.HasPrefix(command.Command, "scan ") {
+			d := strings.TrimSpace(strings.TrimPrefix(command.Command, "scan "))
+			if d != "" {
+				dir = d
+			}
+		}
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: scanDirectoryForMalware(agentid, dir)})
+		return
+	}
+
+	if command.Command == "screen-stream-start" {
+		go startLinuxScreenStream(agentid)
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Live screen stream started (auto-stops after 60s)"})
+		return
+	}
+
+	if command.Command == "screen-stream-stop" {
+		screenStreamMu.Lock()
+		screenStreaming = false
+		screenStreamMu.Unlock()
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Live screen stream stopped"})
+		return
+	}
+
+	if command.Command == "pty-start" {
+		msg := startLinuxPTY(agentid)
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "pty-input ") {
+		b64 := strings.TrimPrefix(command.Command, "pty-input ")
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			raw = []byte(b64 + "\n")
+		}
+		ptyMu.Lock()
+		if ptyStdin != nil {
+			_, _ = ptyStdin.Write(raw)
+		}
+		ptyMu.Unlock()
+		return
+	}
+
+	if command.Command == "pty-stop" {
+		stopLinuxPTY()
+		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: "Interactive session closed"})
+		return
+	}
+
+	if strings.HasPrefix(command.Command, "service-start ") || strings.HasPrefix(command.Command, "service-stop ") || strings.HasPrefix(command.Command, "service-restart ") {
+		parts := strings.Fields(command.Command)
+		if len(parts) < 2 {
+			return
+		}
+		action := strings.TrimPrefix(parts[0], "service-")
+		svcName := parts[1]
+		out, err := exec.Command("systemctl", action, svcName).CombinedOutput()
+		msg := fmt.Sprintf("Service %s: %s ok", svcName, action)
+		if err != nil {
+			msg = fmt.Sprintf("Service %s %s failed: %v %s", svcName, action, err, string(out))
+		}
 		sendOutput(Output{AgentID: agentid, Given_command: command.Command, Output: msg})
 		return
 	}
@@ -1442,33 +1689,65 @@ func executeSudoCommand(command, password string) (string, error) {
 
 //Take a screenshot on the computer itself
 func takeScreenshot(agentID string) (string, error) {
-	// Create a temporary file to store the screenshot
+	if _, err := exec.LookPath("scrot"); err != nil {
+		if _, err2 := exec.LookPath("import"); err2 != nil {
+			ensureLinuxDeps()
+		}
+	}
+
 	tmpfile, err := ioutil.TempFile("", "screenshot-*.png")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file: %v", err)
 	}
-	defer tmpfile.Close()
+	tmpPath := tmpfile.Name()
+	tmpfile.Close()
+	_ = os.Remove(tmpPath) // remove 0-byte placeholder so older scrot versions don't refuse to overwrite
 
-	cmd := exec.Command("import", "-window", "root", tmpfile.Name())
-	err = cmd.Run()
-
-	if err != nil {
-		// Try alternative screenshot tools if import fails
-		cmd = exec.Command("scrot", tmpfile.Name())
-		err = cmd.Run()
-
-		if err != nil {
-			// Try gnome-screenshot if scrot fails
-			cmd = exec.Command("gnome-screenshot", "-f", tmpfile.Name())
-			err = cmd.Run()
-
-			if err != nil {
-				return "", fmt.Errorf("failed to take screenshot: %v", err)
+	// Ensure DISPLAY and XAUTHORITY are set even when running from a root systemd service
+	env := os.Environ()
+	if os.Getenv("DISPLAY") == "" {
+		display := ":0"
+		if sockets, err := filepath.Glob("/tmp/.X11-unix/X*"); err == nil && len(sockets) > 0 {
+			display = ":" + strings.TrimPrefix(filepath.Base(sockets[0]), "X")
+		}
+		env = append(env, "DISPLAY="+display)
+	}
+	if os.Getenv("XAUTHORITY") == "" {
+		var candidates []string
+		for _, pat := range []string{"/home/*/.Xauthority", "/run/user/*/gdm/Xauthority", "/run/user/*/.mutter-Xwaylandauth*", "/var/run/lightdm/root/*"} {
+			if matches, err := filepath.Glob(pat); err == nil {
+				candidates = append(candidates, matches...)
+			}
+		}
+		for _, c := range candidates {
+			if _, err := os.Stat(c); err == nil {
+				env = append(env, "XAUTHORITY="+c)
+				break
 			}
 		}
 	}
 
-	return tmpfile.Name(), nil
+	var lastErr string
+	for _, args := range [][]string{
+		{"scrot", tmpPath},
+		{"import", "-window", "root", tmpPath},
+		{"gnome-screenshot", "-f", tmpPath},
+	} {
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Env = env
+		out, runErr := cmd.CombinedOutput()
+		if runErr == nil {
+			if info, stErr := os.Stat(tmpPath); stErr == nil && info.Size() > 0 {
+				return tmpPath, nil
+			}
+		}
+		if runErr != nil {
+			lastErr = fmt.Sprintf("%s: %v %s", args[0], runErr, strings.TrimSpace(string(out)))
+		}
+	}
+
+	_ = os.Remove(tmpPath)
+	return "", fmt.Errorf("screenshot failed (%s)", lastErr)
 }
 
 
@@ -1986,11 +2265,214 @@ func listDirectoryJSON(dirPath string) string {
 }
 
 var (
-	logBufMu sync.Mutex
-	logBuf   []Log
+	logBufMu        sync.Mutex
+	logBuf          []Log
+	screenStreamMu  sync.Mutex
+	screenStreaming bool
+	ptyMu           sync.Mutex
+	ptyCmd          *exec.Cmd
+	ptyStdin        io.WriteCloser
 )
 
 const maxBufferedLogs = 500
+
+func isUSBAllowed(agentID, dev string) bool {
+	resp, err := (&http.Client{Timeout: 4 * time.Second}).Get(ServerURL + "/usb-allowlist?agent_id=" + agentID)
+	if err != nil {
+		return true // fail-open if server unreachable
+	}
+	defer resp.Body.Close()
+	var res struct {
+		Data []struct {
+			DeviceName string `json:"device_name"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return true
+	}
+	if len(res.Data) == 0 {
+		return true // no allowlist configured yet -> allow
+	}
+	for _, item := range res.Data {
+		if strings.Contains(strings.ToLower(dev), strings.ToLower(item.DeviceName)) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanLANDevicesJSON() string {
+	type lanDevice struct {
+		IP        string `json:"ip"`
+		MAC       string `json:"mac"`
+		OpenPorts []int  `json:"open_ports"`
+	}
+	var devices []lanDevice
+	seen := map[string]bool{}
+
+	if data, err := os.ReadFile("/proc/net/arp"); err == nil {
+		for i, line := range strings.Split(string(data), "\n") {
+			if i == 0 {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 4 && fields[3] != "00:00:00:00:00:00" && !seen[fields[0]] {
+				seen[fields[0]] = true
+				var ports []int
+				for _, p := range []int{22, 80, 443, 445, 3389, 8080} {
+					if c, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", fields[0], p), 250*time.Millisecond); err == nil {
+						ports = append(ports, p)
+						c.Close()
+					}
+				}
+				devices = append(devices, lanDevice{IP: fields[0], MAC: fields[3], OpenPorts: ports})
+			}
+		}
+	}
+	b, _ := json.Marshal(devices)
+	return string(b)
+}
+
+func scanDirectoryForMalware(agentID, dir string) string {
+	blocked := map[string]string{}
+	if resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(ServerURL + "/malware-hashes"); err == nil {
+		var res struct {
+			Data []struct {
+				SHA256 string `json:"sha256"`
+				Name   string `json:"name"`
+			} `json:"data"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&res) == nil {
+			for _, h := range res.Data {
+				blocked[strings.ToLower(h.SHA256)] = h.Name
+			}
+		}
+		resp.Body.Close()
+	}
+
+	var scanned int
+	var quarantined []string
+	_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info == nil || info.IsDir() || info.Size() > 25*1024*1024 {
+			return nil
+		}
+		scanned++
+		sha := strings.ToLower(computeFileSHA256(p))
+		if name, hit := blocked[sha]; hit {
+			qPath := p + ".isolated"
+			if os.Rename(p, qPath) == nil {
+				_ = os.Chmod(qPath, 0000)
+				recordQuarantineOnServer(agentID, p, qPath, sha, fmt.Sprintf("%04o", info.Mode().Perm()))
+				quarantined = append(quarantined, fmt.Sprintf("%s (%s)", p, name))
+				sendLog(Log{
+					AgentID:   agentID,
+					Timestamp: time.Now().Format(time.RFC3339),
+					Event:     "malware_detected",
+					Details:   fmt.Sprintf("Quarantined %s matching blocklist %s (%s)", p, name, sha),
+					Severity:  "critical",
+				})
+			}
+		}
+		return nil
+	})
+	return fmt.Sprintf("Scanned %d files in %s. Quarantined %d matches: %v", scanned, dir, len(quarantined), quarantined)
+}
+
+func startLinuxScreenStream(agentID string) {
+	screenStreamMu.Lock()
+	if screenStreaming {
+		screenStreamMu.Unlock()
+		return
+	}
+	screenStreaming = true
+	screenStreamMu.Unlock()
+
+	sentAny := false
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		screenStreamMu.Lock()
+		active := screenStreaming
+		screenStreamMu.Unlock()
+		if !active {
+			return
+		}
+		path, err := takeScreenshot(agentID)
+		if err != nil {
+			if !sentAny {
+				sendOutput(Output{AgentID: agentID, Given_command: "screen-stream-start", Output: fmt.Sprintf("Screen capture error: %v", err)})
+				break
+			}
+		} else {
+			if b, readErr := os.ReadFile(path); readErr == nil {
+				b64 := base64.StdEncoding.EncodeToString(b)
+				sendJSONWithKey(fmt.Sprintf("%s/agents/%s/screen-frame", ServerURL, agentID), map[string]string{
+					"image": b64,
+				})
+				sentAny = true
+			}
+			_ = os.Remove(path)
+		}
+		time.Sleep(700 * time.Millisecond)
+	}
+	screenStreamMu.Lock()
+	screenStreaming = false
+	screenStreamMu.Unlock()
+}
+
+func stopLinuxPTY() {
+	ptyMu.Lock()
+	defer ptyMu.Unlock()
+	if ptyStdin != nil {
+		_ = ptyStdin.Close()
+		ptyStdin = nil
+	}
+	if ptyCmd != nil && ptyCmd.Process != nil {
+		_ = ptyCmd.Process.Kill()
+		ptyCmd = nil
+	}
+}
+
+func startLinuxPTY(agentID string) string {
+	stopLinuxPTY()
+	ptyMu.Lock()
+	defer ptyMu.Unlock()
+
+	cmd := exec.Command("script", "-qfc", "/bin/bash", "/dev/null")
+	if _, err := exec.LookPath("script"); err != nil {
+		cmd = exec.Command("/bin/bash", "-i")
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Sprintf("Failed to open stdin: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Sprintf("Failed to open stdout: %v", err)
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		return fmt.Sprintf("Failed to start shell: %v", err)
+	}
+	ptyCmd = cmd
+	ptyStdin = stdin
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := stdout.Read(buf)
+			if n > 0 {
+				sendJSONWithKey(fmt.Sprintf("%s/agents/%s/pty-output", ServerURL, agentID), map[string]string{
+					"output": string(buf[:n]),
+				})
+			}
+			if err != nil {
+				break
+			}
+		}
+		stopLinuxPTY()
+	}()
+	return "Interactive shell started"
+}
 
 func postJSONWithKey(targetURL string, payload interface{}) bool {
 	data, err := json.Marshal(payload)
@@ -2079,14 +2561,53 @@ func collectTelemetry(agentID string) map[string]interface{} {
 	}
 
 	var cpuPct, memPct, diskPct float64
+	var cpuModel string
+	var totalRAM uint64
 	if pcts, err := cpu.Percent(200*time.Millisecond, false); err == nil && len(pcts) > 0 {
 		cpuPct = pcts[0]
 	}
+	if infos, err := cpu.Info(); err == nil && len(infos) > 0 {
+		cpuModel = infos[0].ModelName
+	}
 	if vm, err := mem.VirtualMemory(); err == nil {
 		memPct = vm.UsedPercent
+		totalRAM = vm.Total / (1024 * 1024)
 	}
 	if du, err := disk.Usage("/"); err == nil {
 		diskPct = du.UsedPercent
+	}
+
+	serial := ""
+	if b, err := os.ReadFile("/sys/class/dmi/id/product_serial"); err == nil {
+		serial = strings.TrimSpace(string(b))
+	} else if info, err := host.Info(); err == nil {
+		serial = info.HostID
+	}
+
+	batteryPct := -1
+	if b, err := os.ReadFile("/sys/class/power_supply/BAT0/capacity"); err == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			batteryPct = v
+		}
+	}
+
+	fwEnabled := false
+	if out, err := exec.Command("ufw", "status").Output(); err == nil && strings.Contains(string(out), "Status: active") {
+		fwEnabled = true
+	} else if out, err := exec.Command("iptables", "-L", "-n").Output(); err == nil && strings.Count(string(out), "\n") > 8 {
+		fwEnabled = true
+	}
+
+	diskEnc := false
+	if out, err := exec.Command("lsblk", "-o", "TYPE").Output(); err == nil && strings.Contains(string(out), "crypt") {
+		diskEnc = true
+	}
+
+	pendingUpdates := 0
+	if out, err := exec.Command("bash", "-c", "apt list --upgradable 2>/dev/null | grep -c upgradable || true").Output(); err == nil {
+		if v, err := strconv.Atoi(strings.TrimSpace(string(out))); err == nil {
+			pendingUpdates = v
+		}
 	}
 
 	ipAddr, macAddr := "", ""
@@ -2113,17 +2634,149 @@ func collectTelemetry(agentID string) map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"agent_id":     agentID,
-		"hostname":     hostname,
-		"os_version":   osVersion,
-		"architecture": arch,
-		"ip_address":   ipAddr,
-		"mac_address":  macAddr,
-		"cpu_usage":    cpuPct,
-		"mem_usage":    memPct,
-		"disk_usage":   diskPct,
-		"isolated":     isHostIsolated,
+		"agent_id":         agentID,
+		"hostname":         hostname,
+		"os_version":       osVersion,
+		"architecture":     arch,
+		"ip_address":       ipAddr,
+		"mac_address":      macAddr,
+		"cpu_usage":        cpuPct,
+		"mem_usage":        memPct,
+		"disk_usage":       diskPct,
+		"cpu_model":        cpuModel,
+		"total_ram_mb":     totalRAM,
+		"serial_number":    serial,
+		"battery_pct":      batteryPct,
+		"firewall_enabled": fwEnabled,
+		"disk_encrypted":   diskEnc,
+		"pending_updates":  pendingUpdates,
+		"isolated":         isHostIsolated,
+		"lost_mode":        isLostMode,
 	}
+}
+
+func getLinuxSoftwareJSON() string {
+	type pkgItem struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	var list []pkgItem
+	out, err := exec.Command("dpkg-query", "-W", "-f=${Package}\t${Version}\n").Output()
+	if err != nil {
+		out, err = exec.Command("rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}\n").Output()
+	}
+	if err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			parts := strings.SplitN(line, "\t", 2)
+			if len(parts) == 2 && parts[0] != "" {
+				list = append(list, pkgItem{Name: parts[0], Version: parts[1]})
+			}
+		}
+	}
+	b, _ := json.Marshal(list)
+	return string(b)
+}
+
+func getLinuxUsersJSON() string {
+	type userItem struct {
+		Username string `json:"username"`
+		UID      string `json:"uid"`
+		Shell    string `json:"shell"`
+		IsAdmin  bool   `json:"is_admin"`
+	}
+	sudoMembers := map[string]bool{"root": true}
+	if grpOut, err := exec.Command("getent", "group", "sudo").Output(); err == nil {
+		parts := strings.Split(strings.TrimSpace(string(grpOut)), ":")
+		if len(parts) >= 4 {
+			for _, u := range strings.Split(parts[3], ",") {
+				if u != "" {
+					sudoMembers[u] = true
+				}
+			}
+		}
+	}
+	var list []userItem
+	if data, err := os.ReadFile("/etc/passwd"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.Split(line, ":")
+			if len(fields) < 7 {
+				continue
+			}
+			uid, _ := strconv.Atoi(fields[2])
+			if uid == 0 || (uid >= 1000 && uid < 65534) {
+				list = append(list, userItem{
+					Username: fields[0],
+					UID:      fields[2],
+					Shell:    fields[6],
+					IsAdmin:  sudoMembers[fields[0]],
+				})
+			}
+		}
+	}
+	b, _ := json.Marshal(list)
+	return string(b)
+}
+
+func ensureLinuxDeps() {
+	missing := false
+	for _, bin := range []string{"scrot", "ffmpeg", "iptables", "curl"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return
+	}
+	cmd := `
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq || true
+  apt-get install -y -qq libpcap0.8 curl ca-certificates iptables scrot ffmpeg fswebcam || apt-get install -y -qq libpcap0.8t64 curl ca-certificates iptables scrot ffmpeg fswebcam || true
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y -q libpcap curl ca-certificates iptables scrot ffmpeg || true
+elif command -v pacman >/dev/null 2>&1; then
+  pacman -Sy --noconfirm --needed libpcap curl ca-certificates iptables scrot ffmpeg || true
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache libpcap curl ca-certificates iptables ffmpeg scrot || true
+fi`
+	_ = exec.Command("bash", "-c", cmd).Run()
+}
+
+func selfUpdateLinuxAgent(agentID string) string {
+	ensureLinuxDeps()
+	dlURL := fmt.Sprintf("%s/agents/%s/download?rebuild=1", ServerURL, agentID)
+	tmpPath := "/tmp/silo-agent-update"
+	resp, err := http.Get(dlURL)
+	if err != nil {
+		return fmt.Sprintf("Self-update download failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("Self-update server returned %s", resp.Status)
+	}
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return fmt.Sprintf("Failed to create temp binary: %v", err)
+	}
+	_, copyErr := io.Copy(out, resp.Body)
+	out.Close()
+	if copyErr != nil {
+		return fmt.Sprintf("Failed to write binary: %v", copyErr)
+	}
+	_ = os.Chmod(tmpPath, 0755)
+	exePath, err := os.Executable()
+	if err != nil {
+		exePath = "/usr/local/bin/silo-agent"
+	}
+	if err := os.Rename(tmpPath, exePath); err != nil {
+		return fmt.Sprintf("Failed to replace binary: %v", err)
+	}
+	go func() {
+		time.Sleep(1 * time.Second)
+		exec.Command("systemctl", "restart", "silo-edr").Run()
+	}()
+	return "Agent updated and restarting service..."
 }
 
 func getProcessListJSON() string {
@@ -2151,6 +2804,33 @@ func getProcessListJSON() string {
 		list = append(list, procInfo{
 			PID: p.Pid, PPID: ppid, Name: name, User: usr,
 			CPU: cpuP, Mem: memP, Cmdline: cmd,
+		})
+	}
+	b, _ := json.Marshal(list)
+	return string(b)
+}
+
+func getLinuxServicesJSON() string {
+	type svcItem struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+		Desc   string `json:"description"`
+	}
+	out, err := exec.Command("systemctl", "list-units", "--type=service", "--all", "--no-pager", "--no-legend", "--plain").Output()
+	if err != nil {
+		return "[]"
+	}
+	var list []svcItem
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		desc := strings.Join(fields[4:], " ")
+		list = append(list, svcItem{
+			Name:   fields[0],
+			Status: fields[3],
+			Desc:   desc,
 		})
 	}
 	b, _ := json.Marshal(list)

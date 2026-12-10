@@ -118,14 +118,14 @@ function getEventConfig(event) {
     const configs = {
         'ERROR': { 
             bg: 'bg-red-500/10', 
-            text: 'text-red-400', 
-            border: 'border-red-500/30',
+            text: 'text-[#CB7087]', 
+            border: 'border-[#EDBECA]',
             icon: 'pi-exclamation-circle'
         },
         'WARNING': { 
             bg: 'bg-amber-500/10', 
-            text: 'text-amber-400', 
-            border: 'border-amber-500/30',
+            text: 'text-[#CB7087]', 
+            border: 'border-[#EDBECA]',
             icon: 'pi-exclamation-triangle'
         },
         'INFO': { 
@@ -136,20 +136,20 @@ function getEventConfig(event) {
         },
         'BASH': { 
             bg: 'bg-purple-500/10', 
-            text: 'text-purple-400', 
-            border: 'border-purple-500/30',
+            text: 'text-[#CB7087]', 
+            border: 'border-[#EDBECA]',
             icon: 'pi-hashtag'
         },
         'COMMAND': { 
             bg: 'bg-blue-500/10', 
-            text: 'text-blue-400', 
+            text: 'text-[#CB7087]', 
             border: 'border-blue-500/30',
             icon: 'pi-code'
         },
         'CONNECTION': { 
             bg: 'bg-green-500/10', 
-            text: 'text-green-400', 
-            border: 'border-green-500/30',
+            text: 'text-[#CB7087]', 
+            border: 'border-[#EDBECA]',
             icon: 'pi-link'
         }
     };

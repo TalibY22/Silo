@@ -34,15 +34,10 @@ async function handleLogin() {
 
 <template>
     <div class="min-h-screen flex items-center justify-center px-4" style="background-color: #FFF1E4;">
-        <div class="w-full max-w-sm rounded-2xl p-8 shadow-sm" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+        <div class="w-full max-w-sm rounded-2xl p-8" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
             <div class="mb-8">
-                <div class="flex items-center gap-2.5 mb-2">
-                    <div class="w-9 h-9 rounded-lg flex items-center justify-center" style="background-color: #FFD6DC;">
-                        <i class="pi pi-shield text-lg" style="color: #CB7087;"></i>
-                    </div>
-                    <h1 class="text-xl font-semibold tracking-tight" style="color: #2F2026;">Silo EDR</h1>
-                </div>
-                <p class="text-sm" style="color: #6E565F;">Sign in to manage endpoints and telemetry.</p>
+                <h1 class="text-2xl font-semibold tracking-tight" style="color: #2F2026;">Silo</h1>
+                <p class="text-sm mt-1" style="color: #6E565F;">Sign in to continue.</p>
             </div>
 
             <form @submit.prevent="handleLogin" class="space-y-4">

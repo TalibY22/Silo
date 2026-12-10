@@ -278,7 +278,7 @@ onUnmounted(() => {
                     </template>
                     <Column header="Name" style="min-width: 16rem">
                         <template #body="sp">
-                            <button v-if="sp.data.is_dir" @click="browseDirectory(sp.data.path)" class="flex items-center gap-2 text-sky-400 hover:underline font-mono text-xs">
+                            <button v-if="sp.data.is_dir" @click="browseDirectory(sp.data.path)" class="flex items-center gap-2 text-[#CB7087] hover:underline font-mono text-xs">
                                 <i class="pi pi-folder"></i>
                                 <span>{{ sp.data.name }}/</span>
                             </button>
@@ -399,12 +399,12 @@ onUnmounted(() => {
                 <div>
                     <div class="text-xs text-slate-400 mb-1">Suspicious Indicators</div>
                     <div v-if="analysisResult.indicators && analysisResult.indicators.length" class="flex flex-wrap gap-1.5">
-                        <span v-for="ind in analysisResult.indicators" :key="ind" class="px-2 py-0.5 rounded bg-red-500/15 text-red-400 font-mono text-xs">{{ ind }}</span>
+                        <span v-for="ind in analysisResult.indicators" :key="ind" class="px-2 py-0.5 rounded bg-[#FFD6DC] text-[#CB7087] font-mono text-xs">{{ ind }}</span>
                     </div>
                     <div v-else class="text-xs text-slate-500">No common suspicious strings matched.</div>
                 </div>
                 <div class="pt-2 flex justify-end">
-                    <a :href="analysisResult.vt_url" target="_blank" class="text-xs text-sky-400 hover:underline">
+                    <a :href="analysisResult.vt_url" target="_blank" class="text-xs text-[#CB7087] hover:underline">
                         Check SHA-256 on VirusTotal →
                     </a>
                 </div>

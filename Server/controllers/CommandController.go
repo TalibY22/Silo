@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"edr/Server/middleware"
 	"edr/Server/models"
 	"edr/Server/realtime"
 
@@ -54,11 +55,31 @@ func ShowCommands(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": commands})
 }
 
-// StoreCommands creates a new command for a specific agent (or agent_id = 0 for all agents).
+// StoreCommands creates a new command for a specific agent, a group_tag, or agent_id = 0 for all agents.
 func StoreCommands(c *gin.Context) {
 	var input models.CreateAgentCommand
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if input.Group != "" {
+		var targets []models.Agent
+		models.DB.Where("group_tag = ?", input.Group).Find(&targets)
+		var created []models.Command
+		for _, ag := range targets {
+			cmd := models.Command{
+				AgentID:   ag.ID,
+				Command:   input.Command,
+				Arguments: input.Arguments,
+				Status:    "pending",
+			}
+			if err := models.DB.Create(&cmd).Error; err == nil {
+				created = append(created, cmd)
+				realtime.GlobalHub.NotifyCommand(strconv.Itoa(int(ag.ID)), cmd)
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"message": fmt.Sprintf("Command queued for %d agents in group %s", len(created), input.Group), "data": created})
 		return
 	}
 
@@ -76,6 +97,7 @@ func StoreCommands(c *gin.Context) {
 
 	// Push immediately to SSE-connected agent(s)
 	realtime.GlobalHub.NotifyCommand(strconv.Itoa(int(input.AgentID)), command)
+	middleware.RecordAudit(c, "run_command", fmt.Sprintf("agent:%d group:%s", input.AgentID, input.Group), input.Command)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Command added", "data": command})
 }

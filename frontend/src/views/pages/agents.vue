@@ -149,16 +149,17 @@ function getOsIcon(os) {
 function getFileIcon(filename) {
     if (!filename) return 'pi pi-file';
     const ext = filename.split('.').pop().toLowerCase();
-    if (['jpg', 'jpeg', 'png', 'gif'].includes(ext)) return 'pi pi-image text-blue-500';
-    if (['txt', 'log'].includes(ext)) return 'pi pi-file-edit text-green-500';
-    if (['pdf'].includes(ext)) return 'pi pi-file-pdf text-red-500';
-    if (['zip', 'rar', 'tar', 'gz'].includes(ext)) return 'pi pi-file-archive text-yellow-500';
+    if (['jpg', 'jpeg', 'png', 'gif'].includes(ext)) return 'pi pi-image text-[#CB7087]';
+    if (['txt', 'log'].includes(ext)) return 'pi pi-file-edit text-[#CB7087]';
+    if (['pdf'].includes(ext)) return 'pi pi-file-pdf text-[#CB7087]';
+    if (['zip', 'rar', 'tar', 'gz'].includes(ext)) return 'pi pi-file-archive text-[#CB7087]';
     return 'pi pi-file text-gray-500';
 }
 
 function openNew() {
     agent.value = {
         name: '',
+        group_tag: 'default',
         os: null,
         status: 'offline',
         server_url: publicServerUrl.value || (API_URL.startsWith('http') ? API_URL : `${window.location.protocol}//${window.location.hostname}:8080`),
@@ -166,6 +167,23 @@ function openNew() {
     };
     submitted.value = false;
     agentDialog.value = true;
+}
+
+const groupTarget = ref('default');
+const groupCommand = ref('');
+
+async function runGroupCommand() {
+    if (!groupTarget.value.trim() || !groupCommand.value.trim()) return;
+    const res = await apiFetch('/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group: groupTarget.value.trim(), command: groupCommand.value.trim(), arguments: '' })
+    });
+    if (res.ok) {
+        const data = await res.json();
+        toast.add({ severity: 'success', summary: 'Group Command', detail: data.message || 'Queued', life: 3000 });
+        groupCommand.value = '';
+    }
 }
 
 function hideDialog() {
@@ -179,6 +197,7 @@ async function saveAgent() {
         try {
             const agentData = {
                 name: agent.value.name,
+                group_tag: agent.value.group_tag || 'default',
                 os: agent.value.os.value || agent.value.os,
                 status: agent.value.status?.value || agent.value.status || 'offline',
                 server_url: agent.value.server_url || API_URL,
@@ -189,7 +208,7 @@ async function saveAgent() {
                 await apiFetch(`/agents/${agent.value.id}`, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name: agentData.name, description: agentData.description })
+                    body: JSON.stringify({ name: agentData.name, group_tag: agentData.group_tag, description: agentData.description })
                 });
                 toast.add({ severity: 'success', summary: 'Updated', detail: 'Agent updated', life: 2500 });
                 await loadAgents();
@@ -423,6 +442,16 @@ async function toggleHostIsolation(ag) {
     toast.add({ severity: ag.isolated ? 'info' : 'warn', summary: 'Containment', detail: `${cmd} queued for ${ag.name}`, life: 3000 });
 }
 
+async function wakeAgent(ag) {
+    const res = await apiFetch(`/agents/${ag.id}/wake`, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) {
+        toast.add({ severity: 'success', summary: 'Wake-on-LAN', detail: data.message, life: 3000 });
+    } else {
+        toast.add({ severity: 'error', summary: 'Wake Failed', detail: data.error || 'Unable to wake', life: 3000 });
+    }
+}
+
 async function openQuarantineDialog(ag) {
     quarantineAgent.value = ag;
     quarantineDialog.value = true;
@@ -544,6 +573,13 @@ onUnmounted(() => {
             </div>
         </div>
 
+        <div class="p-3 rounded-xl flex flex-wrap gap-2 items-center mb-2" style="background-color: #FFFFFF; border: 1px solid #EDBECA;">
+            <span class="text-xs font-medium" style="color: #6E565F;">Group Action:</span>
+            <InputText v-model="groupTarget" placeholder="Group tag (e.g. home-servers)" class="w-44 text-sm" />
+            <InputText v-model="groupCommand" placeholder="Command (e.g. check-compliance, update-agent, lock-screen)" class="flex-1 text-sm" @keyup.enter="runGroupCommand" />
+            <Button label="Run on Group" icon="pi pi-send" size="small" @click="runGroupCommand" />
+        </div>
+
         <div class="table-panel">
             <Toolbar class="table-toolbar">
                 <template #start>
@@ -637,7 +673,7 @@ onUnmounted(() => {
                                 <i :class="getOsIcon(slotProps.data.os)"></i>
                             </div>
                             <div class="agent-name-info">
-                                <router-link :to="`/agents/${slotProps.data.id}`" class="agent-name hover:text-sky-400 transition">
+                                <router-link :to="`/agents/${slotProps.data.id}`" class="agent-name hover:text-[#CB7087] transition">
                                     {{ slotProps.data.name }}
                                 </router-link>
                                 <span class="agent-desc">{{ slotProps.data.description || 'No description' }}</span>
@@ -655,14 +691,21 @@ onUnmounted(() => {
                     </template>
                 </Column>
                 
-                <Column field="status" header="Status" sortable style="min-width: 10rem">
+                <Column field="status" header="Status" sortable style="min-width: 12rem">
                     <template #body="slotProps">
-                        <div class="flex items-center gap-2">
+                        <div class="flex flex-wrap items-center gap-1.5">
                             <div class="status-badge" :class="getStatusClass(slotProps.data.status)">
                                 <span class="status-dot"></span>
                                 <span>{{ slotProps.data.status }}</span>
                             </div>
-                            <span v-if="slotProps.data.isolated" class="px-2 py-0.5 rounded bg-red-500/20 text-red-400 text-xs font-bold">ISOLATED</span>
+                            <span class="px-2 py-0.5 rounded text-xs font-mono" style="background-color: #FFF1E4; border: 1px solid #EDBECA; color: #6E565F;">
+                                {{ slotProps.data.group_tag || 'default' }}
+                            </span>
+                            <span v-if="slotProps.data.compliance_status && slotProps.data.compliance_status !== 'unknown'" class="px-2 py-0.5 rounded text-xs" style="background-color: #FFD6DC; color: #7D394B;">
+                                {{ slotProps.data.compliance_status }}
+                            </span>
+                            <span v-if="slotProps.data.isolated" class="px-2 py-0.5 rounded text-xs font-semibold" style="background-color: #CB7087; color: #FFFFFF;">ISOLATED</span>
+                            <span v-if="slotProps.data.lost_mode" class="px-2 py-0.5 rounded text-xs font-semibold" style="background-color: #CB7087; color: #FFFFFF;">LOST</span>
                         </div>
                     </template>
                 </Column>
@@ -685,6 +728,14 @@ onUnmounted(() => {
                 <Column :exportable="false" style="min-width: 10rem" header="Actions">
                     <template #body="slotProps">
                         <div class="action-buttons">
+                            <Button 
+                                v-if="slotProps.data.status !== 'online'"
+                                icon="pi pi-power-off" 
+                                text 
+                                rounded 
+                                @click="wakeAgent(slotProps.data)" 
+                                v-tooltip.top="'Wake-on-LAN'"
+                            />
                             <Button 
                                 icon="pi pi-code" 
                                 severity="success" 
@@ -784,6 +835,15 @@ onUnmounted(() => {
                     <small v-if="submitted && !agent.name" class="p-error">Name is required.</small>
                 </div>
                 
+                <div class="form-group">
+                    <label for="group_tag">Device Group</label>
+                    <InputText 
+                        id="group_tag" 
+                        v-model.trim="agent.group_tag" 
+                        placeholder="e.g. home-servers, laptops, windows"
+                    />
+                </div>
+
                 <div class="form-group">
                     <label for="os">Operating System</label>
                     <Select 
@@ -944,7 +1004,7 @@ onUnmounted(() => {
         <Dialog v-model:visible="installDialog" :style="{ width: '620px' }" header="One-Line Agent Installer" :modal="true">
             <div v-if="installTarget" class="space-y-4">
                 <p class="text-sm text-[#2F2026]">
-                    Run this command on <strong>{{ installTarget.name }}</strong> ({{ installTarget.os }}) to download, install, and start the Silo EDR agent automatically:
+                    Run this command on <strong>{{ installTarget.name }}</strong> ({{ installTarget.os }}) to download, install, and start the Silo agent automatically:
                 </p>
                 <div class="p-3 rounded bg-[#FFF1E4] border border-[#EDBECA] font-mono text-xs text-[#CB7087] break-all select-all">
                     {{ getInstallCommand(installTarget) }}

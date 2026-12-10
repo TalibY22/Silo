@@ -9,6 +9,7 @@ import (
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"golang.org/x/crypto/bcrypt"
 )
 
 var DB *gorm.DB
@@ -39,6 +40,12 @@ func OpendDB() {
 		&Alert{},
 		&DetectionRule{},
 		&QuarantineItem{},
+		&User{},
+		&AuditLog{},
+		&ScheduledJob{},
+		&Playbook{},
+		&MalwareHash{},
+		&AllowedUSB{},
 	)
 	if err != nil {
 		fmt.Printf("Migration error: %v\n", err)
@@ -46,7 +53,33 @@ func OpendDB() {
 
 	DB = database
 	seedDefaultRules()
+	seedAdminUser()
 	go startLogRetentionJob()
+}
+
+func seedAdminUser() {
+	var count int64
+	DB.Model(&User{}).Count(&count)
+	if count > 0 {
+		return
+	}
+	adminUser := os.Getenv("SILO_ADMIN_USER")
+	if adminUser == "" {
+		adminUser = "admin"
+	}
+	adminPass := os.Getenv("SILO_ADMIN_PASS")
+	if adminPass == "" {
+		adminPass = "admin123"
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(adminPass), bcrypt.DefaultCost)
+	if err != nil {
+		return
+	}
+	DB.Create(&User{
+		Username:     adminUser,
+		PasswordHash: string(hash),
+		Role:         "admin",
+	})
 }
 
 func startLogRetentionJob() {

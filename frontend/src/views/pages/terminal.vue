@@ -52,7 +52,7 @@
 
                 <div class="terminal-body" ref="output" @click="focusInput">
                     <div class="mb-4 text-xs text-[#6E565F] border-b border-slate-800 pb-2">
-                        Connected to Silo EDR. Type <span class="text-slate-200 font-mono">help</span> for built-in commands (`ps`, `sockets`, `screenshot`, `record-screen 10`, `isolate-host`, `browse /tmp`).
+                        Connected to Silo. Type <span class="text-slate-200 font-mono">help</span> for built-in commands (`ps`, `sockets`, `screenshot`, `record-screen 10`, `isolate-host`, `browse /tmp`).
                     </div>
 
                     <div v-for="(cmd, index) in commands" :key="index" class="command-block">

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 
 	"edr/Server/middleware"
 	"edr/Server/models"
+	"edr/Server/realtime"
 
 	"github.com/gin-gonic/gin"
 )
@@ -69,9 +71,15 @@ func StoreAgents(c *gin.Context) {
 
 	serverURL := resolveServerURL(input.ServerURL, c)
 
+	groupTag := strings.TrimSpace(input.GroupTag)
+	if groupTag == "" {
+		groupTag = "default"
+	}
+
 	apiKey := middleware.GenerateAPIKey()
 	agent := models.Agent{
 		Name:        input.Name,
+		GroupTag:    groupTag,
 		OS:          input.OS,
 		Status:      input.Status,
 		IpAddress:   input.IpAddress,
@@ -96,6 +104,7 @@ func StoreAgents(c *gin.Context) {
 		return
 	}
 
+	middleware.RecordAudit(c, "create_agent", agent.Name, fmt.Sprintf("OS=%s Group=%s", agent.OS, agent.GroupTag))
 	c.JSON(http.StatusOK, gin.H{"data": agent, "api_key": apiKey})
 }
 
@@ -109,6 +118,7 @@ func UpdateAgent(c *gin.Context) {
 
 	var input struct {
 		Name        string `json:"name"`
+		GroupTag    string `json:"group_tag"`
 		Description string `json:"description"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
@@ -117,6 +127,9 @@ func UpdateAgent(c *gin.Context) {
 	}
 	if input.Name != "" {
 		agent.Name = input.Name
+	}
+	if input.GroupTag != "" {
+		agent.GroupTag = input.GroupTag
 	}
 	agent.Description = input.Description
 	models.DB.Save(&agent)
@@ -167,6 +180,35 @@ func HealthCheck(c *gin.Context) {
 		agent.MemUsage = hb.MemUsage
 		agent.DiskUsage = hb.DiskUsage
 		agent.Isolated = hb.Isolated
+		agent.LostMode = hb.LostMode
+		if hb.CpuModel != "" {
+			agent.CpuModel = hb.CpuModel
+		}
+		if hb.TotalRAMMB > 0 {
+			agent.TotalRAMMB = hb.TotalRAMMB
+		}
+		if hb.SerialNumber != "" {
+			agent.SerialNumber = hb.SerialNumber
+		}
+		if hb.BatteryPct >= 0 {
+			agent.BatteryPct = hb.BatteryPct
+		}
+		if hb.FirewallEnabled != nil {
+			agent.FirewallEnabled = *hb.FirewallEnabled
+		}
+		if hb.DiskEncrypted != nil {
+			agent.DiskEncrypted = *hb.DiskEncrypted
+		}
+		if hb.PendingUpdates != nil {
+			agent.PendingUpdates = *hb.PendingUpdates
+		}
+		if hb.FirewallEnabled != nil || hb.DiskEncrypted != nil {
+			if agent.FirewallEnabled && agent.DiskEncrypted {
+				agent.ComplianceStatus = "compliant"
+			} else {
+				agent.ComplianceStatus = "non_compliant"
+			}
+		}
 	}
 
 	models.DB.Save(&agent)
@@ -188,15 +230,101 @@ func DeleteAgent(c *gin.Context) {
 		return
 	}
 
-	binaryPath := filepath.Join("./Server/Binaries", "edr-agent-"+id)
-	if agent.OS == "windows" {
-		binaryPath += ".exe"
+	// Clean up associated records so a reused ID never inherits old telemetry/logs
+	models.DB.Where("agent_id = ?", id).Delete(&models.Command{})
+	models.DB.Where("agent_id = ?", id).Delete(&models.Output{})
+	models.DB.Where("agent_id = ?", id).Delete(&models.Log{})
+	models.DB.Where("agent_id = ?", id).Delete(&models.Alert{})
+	models.DB.Where("agent_id = ?", id).Delete(&models.QuarantineItem{})
+
+	var agentFiles []models.Files
+	models.DB.Where("agent = ?", id).Find(&agentFiles)
+	for _, f := range agentFiles {
+		_ = os.Remove(filepath.Join("./Server/Uploads", f.Filename))
 	}
-	if _, err := os.Stat(binaryPath); err == nil {
-		os.Remove(binaryPath)
+	models.DB.Where("agent = ?", id).Delete(&models.Files{})
+
+	_ = os.Remove(filepath.Join("./Server/Binaries", "edr-agent-"+id))
+	_ = os.Remove(filepath.Join("./Server/Binaries", "edr-agent-"+id+".exe"))
+
+	middleware.RecordAudit(c, "delete_agent", agent.Name, "Agent ID "+id)
+	c.JSON(http.StatusOK, gin.H{"data": true})
+}
+
+// WakeAgent sends a Wake-on-LAN magic packet (UDP :9) to the agent's stored MAC address.
+func WakeAgent(c *gin.Context) {
+	id := c.Param("id")
+	var agent models.Agent
+	if err := models.DB.First(&agent, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Agent not found"})
+		return
+	}
+	if agent.MacAddress == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No MAC address recorded for this agent yet"})
+		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": true})
+	hwAddr, err := net.ParseMAC(agent.MacAddress)
+	if err != nil || len(hwAddr) != 6 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid MAC address: " + agent.MacAddress})
+		return
+	}
+
+	var packet [102]byte
+	for i := 0; i < 6; i++ {
+		packet[i] = 0xFF
+	}
+	for i := 1; i <= 16; i++ {
+		copy(packet[i*6:], hwAddr)
+	}
+
+	conn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4bcast, Port: 9})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to open UDP socket: " + err.Error()})
+		return
+	}
+	defer conn.Close()
+	if _, err := conn.Write(packet[:]); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send WoL packet: " + err.Error()})
+		return
+	}
+
+	middleware.RecordAudit(c, "wake_agent", agent.Name, "MAC "+agent.MacAddress)
+	c.JSON(http.StatusOK, gin.H{"message": "Wake-on-LAN magic packet sent to " + agent.MacAddress})
+}
+
+// ReceiveScreenFrame relays a live JPEG/PNG screen frame from an agent to the UI via SSE.
+func ReceiveScreenFrame(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		Image string `json:"image" binding:"required"` // base64 JPEG/PNG
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	realtime.GlobalHub.PublishEvent("screen_frame", map[string]string{
+		"agent_id": id,
+		"image":    req.Image,
+	})
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// ReceivePTYOutput relays interactive shell stdout/stderr chunks from an agent to the UI via SSE.
+func ReceivePTYOutput(c *gin.Context) {
+	id := c.Param("id")
+	var req struct {
+		Output string `json:"output"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	realtime.GlobalHub.PublishEvent("pty_output", map[string]string{
+		"agent_id": id,
+		"output":   req.Output,
+	})
+	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 // DownloadAgent serves the compiled agent binary, compiling on-demand if missing.
@@ -221,7 +349,8 @@ func DownloadAgent(c *gin.Context) {
 	}
 	binaryPath := filepath.Join("./Server/Binaries", binaryName)
 
-	if _, err := os.Stat(binaryPath); os.IsNotExist(err) {
+	_, statErr := os.Stat(binaryPath)
+	if os.IsNotExist(statErr) || c.Query("rebuild") == "1" {
 		if err := compileAgentBinary(agent, serverURL); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to compile agent binary: " + err.Error()})
 			return
